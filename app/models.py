@@ -484,6 +484,8 @@ class SyncCapabilitiesResponse(BaseModel):
     """Response from capabilities sync"""
     synced: int
     failed: int
+    # Models not asked because their node stopped responding during the sync.
+    skipped: int = 0
     results: List[Dict[str, Any]]
 
 

@@ -9,6 +9,7 @@ Handles:
 - Token health validation
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -1572,11 +1573,30 @@ async def discover_antigravity_models(
 # Health Check
 # =============================================================================
 
+# Lower bound for the Antigravity health check's own deadline. v1internal
+# tries several endpoints in turn, so a caller's short generic timeout (5s)
+# would report false failures; without any deadline a hanging API would hold
+# the check for call_v1internal's five-minute read timeout.
+_HEALTH_CHECK_MIN_TIMEOUT = 15.0
+
+
 async def health_check_antigravity(
     oauth_tokens: Dict[str, Any],
     timeout: float = 15.0,
+    project_id: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
-    """Check if an antigravity node is healthy by verifying token validity.
+    """Check that an Antigravity node can actually do its job.
+
+    All of the node's traffic goes to ``v1internal`` on ``cloudcode-pa``, so
+    that is where health is measured. The OAuth ``userinfo`` endpoint accepts a
+    different audience / scope: a token can be valid there and still be
+    rejected by ``v1internal``, which showed the node as healthy while every
+    request failed.
+
+    Args:
+        oauth_tokens: The node's Google OAuth tokens.
+        timeout: Deadline for the check, in seconds (never less than ``_HEALTH_CHECK_MIN_TIMEOUT``).
+        project_id: Google cloudaicompanion project id, when the node has one.
 
     Returns:
         Tuple of (is_healthy, error_message)
@@ -1590,26 +1610,30 @@ async def health_check_antigravity(
     except Exception as e:
         return False, f"Token refresh failed: {e}"
 
-    # Verify token works with a lightweight Google API call
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout, connect=5.0),
-            http2=True,
-        ) as client:
-            response = await client.get(
-                "https://www.googleapis.com/oauth2/v2/userinfo",
-                headers={"Authorization": f"Bearer {access_token}"},
-                timeout=timeout,
-            )
-
-            if response.status_code == 200:
-                return True, None
-            else:
-                return False, f"Token validation failed: HTTP {response.status_code}"
-
-    except httpx.TimeoutException:
+        status_code, body, _url = await asyncio.wait_for(
+            call_v1internal(
+                "fetchAvailableModels",
+                access_token=access_token,
+                body={},
+                project_id=project_id,
+            ),
+            timeout=max(timeout, _HEALTH_CHECK_MIN_TIMEOUT),
+        )
+    except (httpx.TimeoutException, asyncio.TimeoutError):
         return False, "Request timeout"
     except httpx.ConnectError as e:
         return False, f"Connection error: {str(e)}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         return False, str(e)
+
+    if status_code == 200:
+        return True, None
+    # The reason is in the body (e.g. UNAUTHENTICATED); the status code alone
+    # would leave the admin without the "why".
+    detail = ""
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            detail = f" — {err.get('status') or ''} {err.get('message') or ''}".rstrip()
+    return False, f"v1internal fetchAvailableModels failed: HTTP {status_code}{detail}"[:300]

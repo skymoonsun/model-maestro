@@ -792,6 +792,8 @@ export interface VllmModel {
 export interface SyncResult {
   synced: number;
   failed: number;
+  /** Models not asked because their node stopped responding during the sync. */
+  skipped?: number;
   results: Array<{
     display_name: string;
     real_name: string;

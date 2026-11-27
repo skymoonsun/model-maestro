@@ -1240,6 +1240,35 @@ class OllamaProxy:
         return None
 
     @staticmethod
+    def _with_response_model(chunk: Any, response_model: str) -> Any:
+        """An SSE chunk with the ``model`` of its JSON payload(s) replaced.
+
+        Chunks that are not ``data: {...}`` frames carrying a ``model`` (the
+        ``[DONE]`` marker, comments, anything unparsable) are returned as they are.
+        """
+        try:
+            text = chunk.decode("utf-8") if isinstance(chunk, (bytes, bytearray)) else chunk
+            if not isinstance(text, str) or '"model"' not in text:
+                return chunk
+            frames = []
+            changed = False
+            for frame in text.split("\n\n"):
+                stripped = frame.strip()
+                if stripped.startswith("data: ") and stripped != "data: [DONE]":
+                    payload = _json_loads(stripped[6:])
+                    if isinstance(payload, dict) and "model" in payload:
+                        payload["model"] = response_model
+                        frame = "data: " + _json_dumps(payload).decode("utf-8")
+                        changed = True
+                frames.append(frame)
+            if not changed:
+                return chunk
+            rewritten = "\n\n".join(frames)
+            return rewritten.encode("utf-8") if isinstance(chunk, (bytes, bytearray)) else rewritten
+        except Exception:  # noqa: BLE001 — never break a stream over a cosmetic field
+            return chunk
+
+    @staticmethod
     def _usage_from_sse_chunk(chunk: bytes) -> Optional[Dict[str, int]]:
         """Extract OpenAI-style token ``usage`` from an SSE chunk, if present.
 
@@ -2251,13 +2280,16 @@ class OllamaProxy:
             return data_copy
         return data
 
-    async def _map_model_from_ollama(self, data: Any) -> Any:
+    async def _map_model_from_ollama(self, data: Any, override_model: Optional[str] = None) -> Any:
         """
         Map model names in response data from Ollama format to client format.
         Also transforms response to be Cursor-compatible.
         
         Args:
             data: Response data with potential model fields
+            override_model: When set (a request addressed to a model group), the
+                ``model`` field is forced to this value: the client sees the group
+                it asked for, not the member the gateway picked.
         
         Returns:
             Modified data with display model names and Cursor-compatible format
@@ -2267,7 +2299,10 @@ class OllamaProxy:
             
             # Handle 'model' field
             if 'model' in data_copy:
-                data_copy['model'] = model_mapper.get_display_model_name(data_copy['model'])
+                if override_model:
+                    data_copy['model'] = override_model
+                else:
+                    data_copy['model'] = model_mapper.get_display_model_name(data_copy['model'])
             
             # Handle 'name' field
             if 'name' in data_copy:
@@ -3238,6 +3273,7 @@ class OllamaProxy:
                     source=source,
                     url_path=url_path,
                     node_priority_overrides=node_priority_overrides,
+                    is_group_request=is_group_request,
                 )
 
             # Non-streaming requests with failover support
@@ -3267,6 +3303,7 @@ class OllamaProxy:
                 source=source,
                 url_path=url_path,
                 node_priority_overrides=node_priority_overrides,
+                is_group_request=is_group_request,
             )
 
         except HTTPException:
@@ -3309,6 +3346,7 @@ class OllamaProxy:
         source: Optional[str] = None,
         url_path: Optional[str] = None,
         node_priority_overrides: Optional[Dict[int, int]] = None,
+        is_group_request: bool = False,
     ):
         """
         Handle streaming requests with automatic failover.
@@ -3333,6 +3371,9 @@ class OllamaProxy:
             StreamingResponse with failover support
         """
         rsnap = routing_snapshot if routing_snapshot is not None else {}
+        # A request addressed to a group is answered under the group's name,
+        # whichever member serves it (None = report the model itself).
+        response_model = original_group if is_group_request else None
         # Group can override the global default; captured once and reused by the
         # nested generator below (and its retry/fallback checks) via closure.
         max_failover_retries = model_group_manager.get_max_failover_retries(
@@ -3508,6 +3549,8 @@ class OllamaProxy:
                             chunk_usage = self._usage_from_sse_chunk(chunk)
                             if chunk_usage:
                                 specialized_usage = chunk_usage
+                            if response_model:
+                                chunk = self._with_response_model(chunk, response_model)
                             yield chunk
                         if upstream_error is None:
                             await self._record_node_metric_bg(
@@ -3940,7 +3983,7 @@ class OllamaProxy:
                                                                 content_chunk = {
                                                                     "id": json_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                                     "object": "chat.completion.chunk",
-                                                                    "model": model_mapper.get_display_model_name(current_model),
+                                                                    "model": response_model or model_mapper.get_display_model_name(current_model),
                                                                     "choices": [{
                                                                         "index": 0,
                                                                         "delta": {"content": clean_content},
@@ -3952,7 +3995,7 @@ class OllamaProxy:
                                                             tool_calls_chunk = {
                                                                 "id": json_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                                 "object": "chat.completion.chunk",
-                                                                "model": model_mapper.get_display_model_name(current_model),
+                                                                "model": response_model or model_mapper.get_display_model_name(current_model),
                                                                 "choices": [{
                                                                     "index": 0,
                                                                     "delta": {"tool_calls": tool_calls},
@@ -3964,7 +4007,7 @@ class OllamaProxy:
                                                             finish_chunk = {
                                                                 "id": json_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                                 "object": "chat.completion.chunk",
-                                                                "model": model_mapper.get_display_model_name(current_model),
+                                                                "model": response_model or model_mapper.get_display_model_name(current_model),
                                                                 "choices": [{
                                                                     "index": 0,
                                                                     "delta": {},
@@ -3974,7 +4017,7 @@ class OllamaProxy:
                                                             yield b'data: ' + _json_dumps(finish_chunk) + b'\n\n'
                                                             first_chunk_sent = True
                                                         else:
-                                                            mapped_data = await self._map_model_from_ollama(_json_loads(json_str))
+                                                            mapped_data = await self._map_model_from_ollama(_json_loads(json_str), override_model=response_model)
                                                             if isinstance(mapped_data, dict) and 'choices' in mapped_data:
                                                                 choices = mapped_data.get('choices', [])
                                                                 if choices and len(choices) > 0:
@@ -4038,7 +4081,7 @@ class OllamaProxy:
                                                                 content_chunk = {
                                                                     "id": json_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                                     "object": "chat.completion.chunk",
-                                                                    "model": model_mapper.get_display_model_name(current_model),
+                                                                    "model": response_model or model_mapper.get_display_model_name(current_model),
                                                                     "choices": [{
                                                                         "index": 0,
                                                                         "delta": {"content": clean_content},
@@ -4050,7 +4093,7 @@ class OllamaProxy:
                                                             tool_calls_chunk = {
                                                                 "id": json_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                                 "object": "chat.completion.chunk",
-                                                                "model": model_mapper.get_display_model_name(current_model),
+                                                                "model": response_model or model_mapper.get_display_model_name(current_model),
                                                                 "choices": [{
                                                                     "index": 0,
                                                                     "delta": {"tool_calls": tool_calls},
@@ -4062,7 +4105,7 @@ class OllamaProxy:
                                                             finish_chunk = {
                                                                 "id": json_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                                 "object": "chat.completion.chunk",
-                                                                "model": model_mapper.get_display_model_name(current_model),
+                                                                "model": response_model or model_mapper.get_display_model_name(current_model),
                                                                 "choices": [{
                                                                     "index": 0,
                                                                     "delta": {},
@@ -4073,7 +4116,7 @@ class OllamaProxy:
                                                             first_chunk_sent = True
                                                         else:
                                                             # Parsing failed — emit buffered content as plain text
-                                                            mapped_data = await self._map_model_from_ollama(_json_loads(json_str))
+                                                            mapped_data = await self._map_model_from_ollama(_json_loads(json_str), override_model=response_model)
                                                             if isinstance(mapped_data, dict) and 'choices' in mapped_data:
                                                                 choices = mapped_data.get('choices', [])
                                                                 if choices and len(choices) > 0:
@@ -4130,7 +4173,7 @@ class OllamaProxy:
                                                         deepseek_suspicion_buffer = ""
 
                                                 # Normal processing
-                                                mapped_data = await self._map_model_from_ollama(json_data)
+                                                mapped_data = await self._map_model_from_ollama(json_data, override_model=response_model)
 
                                                 # Extract delta for usage tracking
                                                 delta_obj = {}
@@ -4261,7 +4304,7 @@ class OllamaProxy:
                                                     out_chunk = {
                                                         "id": mapped_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                         "object": mapped_data.get('object', 'chat.completion.chunk'),
-                                                        "model": model_mapper.get_display_model_name(current_model),
+                                                        "model": response_model or model_mapper.get_display_model_name(current_model),
                                                         "choices": [{
                                                             "index": 0,
                                                             "delta": out_delta,
@@ -4296,7 +4339,7 @@ class OllamaProxy:
                                                     if isinstance(json_data, dict) and json_data.get("done"):
                                                         prompt_tokens = int(json_data.get("prompt_eval_count") or prompt_tokens or 0)
                                                         completion_tokens = int(json_data.get("eval_count") or completion_tokens or 0)
-                                                    mapped_data = await self._map_model_from_ollama(json_data)
+                                                    mapped_data = await self._map_model_from_ollama(json_data, override_model=response_model)
                                                     yield _json_dumps(mapped_data) + b'\n'
                                                 except (_json_decode_error, UnicodeDecodeError) as e:
                                                     logger.warning(f"[STREAM] JSON parse error: {e}, line: {line[:100]!r}")
@@ -4339,7 +4382,7 @@ class OllamaProxy:
                                         content_chunk = {
                                             "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                                             "object": "chat.completion.chunk",
-                                            "model": model_mapper.get_display_model_name(current_model),
+                                            "model": response_model or model_mapper.get_display_model_name(current_model),
                                             "choices": [{"index": 0, "delta": {"content": clean_content}, "finish_reason": None}]
                                         }
                                         yield b'data: ' + _json_dumps(content_chunk) + b'\n\n'
@@ -4347,7 +4390,7 @@ class OllamaProxy:
                                     tool_calls_chunk = {
                                         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                                         "object": "chat.completion.chunk",
-                                        "model": model_mapper.get_display_model_name(current_model),
+                                        "model": response_model or model_mapper.get_display_model_name(current_model),
                                         "choices": [{"index": 0, "delta": {"tool_calls": tool_calls}, "finish_reason": None}]
                                     }
                                     yield b'data: ' + _json_dumps(tool_calls_chunk) + b'\n\n'
@@ -4355,7 +4398,7 @@ class OllamaProxy:
                                     finish_chunk = {
                                         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                                         "object": "chat.completion.chunk",
-                                        "model": model_mapper.get_display_model_name(current_model),
+                                        "model": response_model or model_mapper.get_display_model_name(current_model),
                                         "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
                                     }
                                     yield b'data: ' + _json_dumps(finish_chunk) + b'\n\n'
@@ -4364,7 +4407,7 @@ class OllamaProxy:
                                     text_chunk = {
                                         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                                         "object": "chat.completion.chunk",
-                                        "model": model_mapper.get_display_model_name(current_model),
+                                        "model": response_model or model_mapper.get_display_model_name(current_model),
                                         "choices": [{"index": 0, "delta": {"content": deepseek_content_buffer}, "finish_reason": None}]
                                     }
                                     yield b'data: ' + _json_dumps(text_chunk) + b'\n\n'
@@ -4377,7 +4420,7 @@ class OllamaProxy:
                                 text_chunk = {
                                     "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                                     "object": "chat.completion.chunk",
-                                    "model": model_mapper.get_display_model_name(current_model),
+                                    "model": response_model or model_mapper.get_display_model_name(current_model),
                                     "choices": [{"index": 0, "delta": {"content": deepseek_suspicion_buffer}, "finish_reason": None}]
                                 }
                                 yield b'data: ' + _json_dumps(text_chunk) + b'\n\n'
@@ -4578,6 +4621,7 @@ class OllamaProxy:
         source: Optional[str] = None,
         url_path: Optional[str] = None,
         node_priority_overrides: Optional[Dict[int, int]] = None,
+        is_group_request: bool = False,
     ):
         """
         Handle non-streaming requests with automatic failover.
@@ -4602,6 +4646,9 @@ class OllamaProxy:
             Response from Ollama
         """
         rsnap = routing_snapshot if routing_snapshot is not None else {}
+        # A request addressed to a group is answered under the group's name,
+        # whichever member serves it (None = report the model itself).
+        response_model = original_group if is_group_request else None
         # Group can override the global default; see _stream_with_failover's twin.
         max_failover_retries = model_group_manager.get_max_failover_retries(
             original_group, DEFAULT_MAX_FAILOVER_RETRIES
@@ -4660,6 +4707,8 @@ class OllamaProxy:
                             source=source or self._detect_request_source(endpoint),
                             url_path=url_path or endpoint,
                         )
+                    if response_model and isinstance(specialized, dict) and 'model' in specialized:
+                        specialized = {**specialized, 'model': response_model}
                     return specialized
             except HTTPException as exc:
                 if exc.status_code < 400:
@@ -4936,9 +4985,15 @@ class OllamaProxy:
                 elif endpoint == "/v1/models":
                     response_data = self._map_openai_models_list(response_data)
                 elif is_openai_endpoint:
-                    response_data = await self._map_model_from_ollama(response_data)
+                    response_data = await self._map_model_from_ollama(response_data, override_model=response_model)
                 else:
                     response_data = self._map_native_ollama_response(response_data)
+                    # Native Ollama bodies name the model in `model` (chat /
+                    # generate) or `name` (show).
+                    if response_model and isinstance(response_data, dict):
+                        for key in ('model', 'name'):
+                            if key in response_data:
+                                response_data[key] = response_model
 
                 # Extract token usage for logging
                 prompt_tokens = 0

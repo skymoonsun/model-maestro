@@ -90,7 +90,11 @@ class NodeManager:
             if not oauth_tokens:
                 return False, "Missing OAuth tokens for antigravity node", None
             from app.google_proxy import health_check_antigravity
-            is_healthy, error = await health_check_antigravity(oauth_tokens, timeout=timeout)
+            # The check calls the API the node serves traffic through, and
+            # that call is tied to the node's project.
+            is_healthy, error = await health_check_antigravity(
+                oauth_tokens, timeout=timeout, project_id=project_id
+            )
             return is_healthy, error, None
 
         # Cursor nodes: simple Bearer API key health check
