@@ -221,6 +221,7 @@ async def create_model_config(
             request=request
         )
         await config_manager.invalidate()
+        await config_manager.load_all()
         
         return ModelConfigResponse(
             id=config.id,
@@ -267,6 +268,7 @@ async def update_model_config(
             request=request
         )
         await config_manager.invalidate()
+        await config_manager.load_all()
         
         return ModelConfigResponse(
             id=config.id,
@@ -310,6 +312,7 @@ async def delete_model_config(
             request=request
         )
         await config_manager.invalidate()
+        await config_manager.load_all()
     
     return None
 
@@ -377,6 +380,7 @@ async def create_tool_set(
             request=request
         )
         await config_manager.invalidate()
+        await config_manager.load_all()
         
         return ToolSetResponse(
             id=ts.id,
@@ -420,6 +424,7 @@ async def update_tool_set(
             request=request
         )
         await config_manager.invalidate()
+        await config_manager.load_all()
         
         return ToolSetResponse(
             id=ts.id,
@@ -455,6 +460,7 @@ async def delete_tool_set(
             request=request
         )
         await config_manager.invalidate()
+        await config_manager.load_all()
     
     return None
 

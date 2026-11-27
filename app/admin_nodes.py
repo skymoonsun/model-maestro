@@ -32,6 +32,14 @@ from app.repositories.node_repository import (
 from app.node_manager import node_manager
 from app.load_balancer import load_balancer
 from app.auth import verify_admin
+from app.node_redaction import (
+    public_node_fields,
+    redact_node_changes,
+    redact_node_payload,
+    restore_masked_headers,
+    restore_masked_oauth_tokens,
+    unmask_secret,
+)
 from app.repositories.audit_log_repository import AuditLogRepository
 
 logger = logging.getLogger(__name__)
@@ -113,6 +121,9 @@ async def create_node(
         # Resolve provider-specific base_url (managed nodes ignore user input)
         # ------------------------------------------------------------------
         base_url = request.base_url
+        # A mask is what responses show in place of a stored secret; on create
+        # there is nothing stored for it to stand for.
+        api_key = unmask_secret(request.api_key)
         aws_secret = None
         aws_session = None
         bedrock_mode = None
@@ -121,13 +132,13 @@ async def create_node(
             region = request.aws_region or 'us-east-1'
             base_url = f"https://bedrock-runtime.{region}.amazonaws.com"
             bedrock_mode = _validate_bedrock_node_fields(
-                api_key=request.api_key,
-                aws_secret_key=request.aws_secret_key,
+                api_key=api_key,
+                aws_secret_key=unmask_secret(request.aws_secret_key),
                 aws_region=request.aws_region,
                 bedrock_auth_mode=request.bedrock_auth_mode,
             )
-            aws_secret = request.aws_secret_key
-            aws_session = request.aws_session_token
+            aws_secret = unmask_secret(request.aws_secret_key)
+            aws_session = unmask_secret(request.aws_session_token)
             if bedrock_mode == 'api_key':
                 aws_secret = None
                 aws_session = None
@@ -135,7 +146,7 @@ async def create_node(
         elif request.node_type == 'cursor':
             from app.cursor_proxy import _cursor_base_url
 
-            _validate_cursor_node_fields(api_key=request.api_key)
+            _validate_cursor_node_fields(api_key=api_key)
             # Use the supplied proxy URL if present, otherwise fall back
             # to the third-party default (https://cursor-api.standardagents.ai/v1).
             if not base_url or not base_url.strip():
@@ -145,7 +156,7 @@ async def create_node(
         node = await repo.create(
             name=request.name,
             base_url=base_url,
-            api_key=request.api_key,
+            api_key=api_key,
             priority=request.priority or 0,
             weight=request.weight or 100,
             is_active=request.is_active if request.is_active is not None else True,
@@ -154,8 +165,11 @@ async def create_node(
             auto_sync_enabled=request.auto_sync_enabled if request.auto_sync_enabled is not None else True,
             health_check_url=request.health_check_url,
             code=request.code,
-            headers=request.headers,
-            oauth_tokens=request.oauth_tokens.model_dump() if request.oauth_tokens else None,
+            headers=restore_masked_headers(request.headers, None),
+            oauth_tokens=(
+                restore_masked_oauth_tokens(request.oauth_tokens.model_dump(), None)
+                if request.oauth_tokens else None
+            ),
             project_id=request.project_id,
             aws_secret_key=aws_secret,
             aws_region=request.aws_region,
@@ -179,33 +193,7 @@ async def create_node(
         await node_manager.invalidate_cache()
         await load_balancer.invalidate_cache()
 
-        return OllamaNodeResponse(
-            id=node.id,
-            name=node.name,
-            base_url=node.base_url,
-            api_key=node.api_key,
-            api_key_set=bool(node.api_key),
-            priority=node.priority,
-            weight=node.weight,
-            is_active=node.is_active,
-            node_type=node.node_type,
-            warmup_enabled=node.warmup_enabled,
-            auto_sync_enabled=node.auto_sync_enabled,
-            code=node.code,
-            health_status=node.health_status,
-            last_health_check=node.last_health_check.isoformat() if node.last_health_check else None,
-            created_at=node.created_at.isoformat() if node.created_at else None,
-            updated_at=node.updated_at.isoformat() if node.updated_at else None,
-            headers=node.headers,
-            oauth_tokens=node.oauth_tokens,
-            project_id=node.project_id,
-            aws_secret_key=node.aws_secret_key,
-            aws_region=node.aws_region,
-            aws_session_token=node.aws_session_token,
-            bedrock_auth_mode=getattr(node, "bedrock_auth_mode", None),
-            scoped_models=node.scoped_models if node.scoped_models is not None else False,
-            auto_cookie_refresh=node.auto_cookie_refresh if node.auto_cookie_refresh is not None else False
-        )
+        return OllamaNodeResponse(**public_node_fields(node))
 
 
 @router.get("", response_model=List[OllamaNodeDetailResponse])
@@ -222,8 +210,10 @@ async def list_nodes(
         
         if active_only:
             nodes = [n for n in nodes if n["is_active"]]
-        
-        return nodes
+
+        # The repository rows carry the real credentials (internal callers
+        # need them to reach the nodes); mask them at the API boundary.
+        return [redact_node_payload(n) for n in nodes]
 
 
 @router.get("/{node_id}", response_model=OllamaNodeDetailResponse)
@@ -245,30 +235,7 @@ async def get_node(
         models = await model_repo.get_models_for_node(node_id)
         
         return OllamaNodeDetailResponse(
-            id=node.id,
-            name=node.name,
-            base_url=node.base_url,
-            api_key=node.api_key,
-            api_key_set=bool(node.api_key),
-            priority=node.priority,
-            weight=node.weight,
-            is_active=node.is_active,
-            node_type=node.node_type,
-            warmup_enabled=node.warmup_enabled,
-            auto_sync_enabled=node.auto_sync_enabled,
-            code=node.code,
-            health_status=node.health_status,
-            last_health_check=node.last_health_check.isoformat() if node.last_health_check else None,
-            created_at=node.created_at.isoformat() if node.created_at else None,
-            updated_at=node.updated_at.isoformat() if node.updated_at else None,
-            headers=node.headers,
-            oauth_tokens=node.oauth_tokens,
-            project_id=node.project_id,
-            aws_secret_key=node.aws_secret_key,
-            aws_region=node.aws_region,
-            aws_session_token=node.aws_session_token,
-            bedrock_auth_mode=getattr(node, "bedrock_auth_mode", None),
-            auto_cookie_refresh=node.auto_cookie_refresh if node.auto_cookie_refresh is not None else False,
+            **public_node_fields(node),
             model_count=len(models),
             models=[
                 {
@@ -311,7 +278,8 @@ async def update_node(
         if request.base_url is not None:
             update_data["base_url"] = request.base_url
         
-        if request.api_key is not None:
+        # A secret sent back as the mask was not edited: leave it as stored.
+        if unmask_secret(request.api_key) is not None:
             update_data["api_key"] = request.api_key
         
         if request.priority is not None:
@@ -347,21 +315,23 @@ async def update_node(
                 update_data["code"] = request.code
 
         if request.headers is not None:
-            update_data["headers"] = request.headers if request.headers else None
+            update_data["headers"] = restore_masked_headers(request.headers, existing_node.headers) or None
 
         if request.oauth_tokens is not None:
-            update_data["oauth_tokens"] = request.oauth_tokens.model_dump() if request.oauth_tokens else None
+            update_data["oauth_tokens"] = restore_masked_oauth_tokens(
+                request.oauth_tokens.model_dump(), existing_node.oauth_tokens
+            ) or None
 
         if request.project_id is not None:
             update_data["project_id"] = request.project_id
 
-        if request.aws_secret_key is not None:
+        if unmask_secret(request.aws_secret_key) is not None:
             update_data["aws_secret_key"] = request.aws_secret_key
 
         if request.aws_region is not None:
             update_data["aws_region"] = request.aws_region
 
-        if request.aws_session_token is not None:
+        if unmask_secret(request.aws_session_token) is not None:
             update_data["aws_session_token"] = request.aws_session_token
 
         if request.bedrock_auth_mode is not None:
@@ -417,37 +387,11 @@ async def update_node(
             action="update_node",
             entity_type="node",
             entity_id=str(node.id),
-            details=update_data,
+            details=redact_node_changes(update_data),
             admin_ip=None
         )
         
-        return OllamaNodeResponse(
-            id=node.id,
-            name=node.name,
-            base_url=node.base_url,
-            api_key=node.api_key,
-            api_key_set=bool(node.api_key),
-            priority=node.priority,
-            weight=node.weight,
-            is_active=node.is_active,
-            node_type=node.node_type,
-            warmup_enabled=node.warmup_enabled,
-            auto_sync_enabled=node.auto_sync_enabled,
-            code=node.code,
-            health_status=node.health_status,
-            last_health_check=node.last_health_check.isoformat() if node.last_health_check else None,
-            created_at=node.created_at.isoformat() if node.created_at else None,
-            updated_at=node.updated_at.isoformat() if node.updated_at else None,
-            headers=node.headers,
-            oauth_tokens=node.oauth_tokens,
-            project_id=node.project_id,
-            aws_secret_key=node.aws_secret_key,
-            aws_region=node.aws_region,
-            aws_session_token=node.aws_session_token,
-            bedrock_auth_mode=getattr(node, "bedrock_auth_mode", None),
-            scoped_models=node.scoped_models if node.scoped_models is not None else False,
-            auto_cookie_refresh=node.auto_cookie_refresh if node.auto_cookie_refresh is not None else False
-        )
+        return OllamaNodeResponse(**public_node_fields(node))
 
 
 @router.delete("/{node_id}")
@@ -761,24 +705,7 @@ async def update_node_priorities(
         # Build response
         response_nodes = []
         for node in updated_nodes:
-            response_nodes.append(OllamaNodeResponse(
-                id=node.id,
-                name=node.name,
-                base_url=node.base_url,
-                api_key=node.api_key,
-                api_key_set=bool(node.api_key),
-                priority=node.priority,
-                weight=node.weight,
-                is_active=node.is_active,
-                node_type=node.node_type,
-                warmup_enabled=node.warmup_enabled,
-                auto_sync_enabled=node.auto_sync_enabled,
-                health_status=node.health_status,
-                last_health_check=node.last_health_check.isoformat() if node.last_health_check else None,
-                created_at=node.created_at.isoformat() if node.created_at else None,
-                updated_at=node.updated_at.isoformat() if node.updated_at else None,
-                auto_cookie_refresh=node.auto_cookie_refresh if node.auto_cookie_refresh is not None else False
-            ))
+            response_nodes.append(OllamaNodeResponse(**public_node_fields(node)))
 
         # Audit log
         audit_repo = AuditLogRepository(session)

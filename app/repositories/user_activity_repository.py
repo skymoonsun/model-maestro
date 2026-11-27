@@ -132,7 +132,13 @@ class UserActivityRepository:
                 func.count(UserActivityLog.id).label("request_count"),
                 func.sum(UserActivityLog.total_tokens).label("total_tokens")
             )
-            .where(UserActivityLog.user_id == user_id)
+            .where(
+                UserActivityLog.user_id == user_id,
+                # Skip non-model rows: failed admin/API requests used to be
+                # logged with model "unknown" and must stay out of the stats.
+                UserActivityLog.model_name.isnot(None),
+                UserActivityLog.model_name != "unknown",
+            )
             .group_by(UserActivityLog.model_name)
             .order_by(func.sum(UserActivityLog.total_tokens).desc())
         )
@@ -236,8 +242,12 @@ class UserActivityRepository:
         start_date: Optional[datetime] = None,
         end_date: Optional[datetime] = None
     ) -> List[dict]:
-        """Get aggregated per-user statistics"""
-        conditions = []
+        """Get aggregated per-user statistics (model traffic only)"""
+        conditions = [
+            # Non-model rows carry no tokens but would inflate request counts.
+            UserActivityLog.model_name.isnot(None),
+            UserActivityLog.model_name != "unknown",
+        ]
         if start_date is not None:
             conditions.append(UserActivityLog.created_at >= start_date)
         if end_date is not None:

@@ -80,7 +80,12 @@ class DashboardService:
         today_result = await session.execute(
             select(
                 func.count(UserActivityLog.id).label("total"),
-                func.sum(case((UserActivityLog.status_code >= 200, 1), else_=0)).label("success"),
+                func.sum(
+                    case(
+                        (and_(UserActivityLog.status_code >= 200, UserActivityLog.status_code < 400), 1),
+                        else_=0,
+                    )
+                ).label("success"),
                 func.sum(case((UserActivityLog.status_code >= 400, 1), else_=0)).label("errors"),
                 func.avg(UserActivityLog.duration_ms).label("avg_duration")
             ).where(UserActivityLog.created_at >= today_start)
@@ -199,7 +204,11 @@ class DashboardService:
                 func.count(UserActivityLog.id).label("requests"),
                 func.sum(UserActivityLog.total_tokens).label("tokens")
             ).where(
-                UserActivityLog.created_at >= month_start
+                UserActivityLog.created_at >= month_start,
+                # Skip non-model rows: failed admin/API requests used to be
+                # logged with model "unknown" and must stay out of the stats.
+                UserActivityLog.model_name.isnot(None),
+                UserActivityLog.model_name != "unknown",
             ).group_by(
                 UserActivityLog.model_name
             ).order_by(
@@ -357,7 +366,9 @@ class DashboardService:
                     UserActivityLog.model_name,
                     func.count(UserActivityLog.id).label("requests")
                 ).where(
-                    UserActivityLog.created_at >= start_date
+                    UserActivityLog.created_at >= start_date,
+                    UserActivityLog.model_name.isnot(None),
+                    UserActivityLog.model_name != "unknown",
                 ).group_by(
                     UserActivityLog.model_name
                 ).order_by(

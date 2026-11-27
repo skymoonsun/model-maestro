@@ -7,13 +7,22 @@ import pytest_asyncio
 
 
 class MockModelGroup:
-    """Mock ModelGroup for testing"""
+    """Mock ModelGroup for testing.
+
+    Must carry every field the group responses READ: the endpoints access
+    ``group.<field>`` and a missing one fails the test with AttributeError
+    (this file broke that way when ``list_in_catalog`` was added). Defaults
+    match the ORM model.
+    """
     def __init__(self, id=1, name="test-group", description=None, strategy="round_robin", is_active=True):
         self.id = id
         self.name = name
         self.description = description
         self.strategy = strategy
         self.is_active = is_active
+        self.list_in_catalog = False
+        self.priority = 0
+        self.max_failover_retries = None
         self.created_at = None
         self.updated_at = None
 
@@ -29,7 +38,9 @@ class MockModelGroupMember:
         weight=1,
         priority=0,
         is_fallback=False,
-        is_active=True
+        is_active=True,
+        is_fallback_413=False,
+        is_metadata_source=False,
     ):
         self.id = id
         self.group_id = group_id
@@ -39,16 +50,32 @@ class MockModelGroupMember:
         self.priority = priority
         self.is_fallback = is_fallback
         self.is_active = is_active
+        self.is_fallback_413 = is_fallback_413
+        self.is_metadata_source = is_metadata_source
+        self.preferred_nodes = []
 
 
 @pytest.fixture
 def mock_db_session():
-    """Mock async database session"""
+    """Mock async database session.
+
+    ``execute`` cannot be a bare AsyncMock: the endpoints consume its result
+    with ``.all()`` / ``.scalars().all()`` / ``.scalar()``, and a bare mock
+    hands back coroutines for those. The result object mimics the part of a
+    SQLAlchemy Result that is actually used.
+    """
+    result = MagicMock()
+    result.all.return_value = []
+    result.scalars.return_value.all.return_value = []
+    result.scalar.return_value = None
+    result.scalar_one_or_none.return_value = None
+
     session = MagicMock()
     session.add = MagicMock()
     session.flush = AsyncMock()
     session.commit = AsyncMock()
-    session.execute = AsyncMock()
+    session.refresh = AsyncMock()
+    session.execute = AsyncMock(return_value=result)
     return session
 
 
@@ -287,6 +314,8 @@ class TestUpdateModelGroup:
         from app.models import ModelGroupUpdateRequest
 
         mock_repo = MagicMock()
+        # The endpoint validates the group first.
+        mock_repo.get_group_by_name = AsyncMock(return_value=sample_model_group)
         mock_repo.update_group = AsyncMock(return_value=sample_model_group)
         mock_repo.get_members_by_group_name = AsyncMock(return_value=sample_group_members)
 
@@ -300,7 +329,11 @@ class TestUpdateModelGroup:
                 result = await update_model_group("smart-models", request, admin="admin")
 
                 assert result.name == "smart-models"
-                mock_repo.update_group.assert_called_once()
+                # The endpoint does not call repo.update_group: it updates the
+                # loaded ORM object in place and flushes.
+                assert result.description == "Updated description"
+                assert result.strategy == "priority"
+                assert sample_model_group.description == "Updated description"
 
     @pytest.mark.asyncio
     async def test_update_model_group_not_found(self, mock_async_session_maker, monkeypatch):
@@ -313,6 +346,7 @@ class TestUpdateModelGroup:
         from app.models import ModelGroupUpdateRequest
 
         mock_repo = MagicMock()
+        mock_repo.get_group_by_name = AsyncMock(return_value=None)
         mock_repo.update_group = AsyncMock(return_value=None)
         mock_repo.get_group_with_members = AsyncMock(return_value=None)
 

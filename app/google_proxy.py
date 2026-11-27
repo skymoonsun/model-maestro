@@ -1384,7 +1384,7 @@ async def proxy_antigravity_request(
                             ) as resp:
                                 if resp.status_code == 200:
                                     async for chunk in stream_google_to_openai(
-                                        resp.aiter_raw(),
+                                        resp.aiter_bytes(),  # decodes Content-Encoding (aiter_raw does not)
                                         model_name,
                                     ):
                                         yield chunk

@@ -50,6 +50,6 @@ class UserLimitRepository:
         """Remove user limits"""
         user_limit = await self.get_user_limit(user_id)
         if user_limit:
-            self.session.delete(user_limit)
+            await self.session.delete(user_limit)
             return True
         return False

@@ -222,6 +222,12 @@ class UserManager:
                     await redis_manager.delete(CACHE_KEYS["USER_LIMIT"].format(username=username))
                     await redis_manager.delete(f"user_node_access:{username}")
                     await redis_manager.delete(f"user_node_model_access:{username}")
+                    # get_current_user trusts the cached token -> username entry
+                    # without re-checking is_active; drop it so a deactivated
+                    # user's token stops working immediately.
+                    user = await user_repo.get_by_username_any(username)
+                    if user is not None and user.token:
+                        await redis_manager.delete(f"token:{user.token}")
 
             return result
 

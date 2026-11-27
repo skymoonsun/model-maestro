@@ -563,6 +563,9 @@ class OllamaNodeResponse(BaseModel):
     base_url: str
     api_key: Optional[str] = None
     api_key_set: bool = False
+    aws_secret_key_set: bool = False
+    aws_session_token_set: bool = False
+    oauth_tokens_set: bool = False
     priority: int = 0
     weight: int = 100
     is_active: bool = True
@@ -600,6 +603,9 @@ class OllamaNodeDetailResponse(BaseModel):
     base_url: str
     api_key: Optional[str] = None
     api_key_set: bool = False
+    aws_secret_key_set: bool = False
+    aws_session_token_set: bool = False
+    oauth_tokens_set: bool = False
     priority: int = 0
     weight: int = 100
     is_active: bool = True

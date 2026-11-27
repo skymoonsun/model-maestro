@@ -590,6 +590,12 @@ async def openclaw_v1_chat_completions(
     if "keep_alive" not in body:
         body["keep_alive"] = -1
 
+    # OpenAI-compatible upstreams only send the final usage chunk of a stream
+    # when asked; without it the activity row is logged with 0 tokens (the
+    # /v1/chat/completions endpoint does the same, see main.py).
+    if stream and "stream_options" not in body:
+        body["stream_options"] = {"include_usage": True}
+
     return await ollama_proxy.proxy_request(
         method="POST",
         endpoint="/v1/chat/completions",

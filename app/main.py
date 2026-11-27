@@ -148,7 +148,16 @@ class ErrorOnlyLogMiddleware(BaseHTTPMiddleware):
             token = auth[7:]
             try:
                 import jwt as _jwt
-                payload = _jwt.decode(token, settings.jwt_secret_key, algorithms=["HS256"])
+                # Same checks as UserManager.verify_token: signature only. User
+                # tokens carry aud="llm-api"; decoding without an audience (or
+                # with verification on) raises InvalidAudienceError and every
+                # failed request would be attributed to "anonymous".
+                payload = _jwt.decode(
+                    token,
+                    settings.jwt_secret_key,
+                    algorithms=["HS256"],
+                    options={"verify_exp": False, "verify_iss": False, "verify_aud": False},
+                )
                 return payload.get("sub")
             except Exception:
                 return None
@@ -192,6 +201,24 @@ class ErrorOnlyLogMiddleware(BaseHTTPMiddleware):
             return "ps"
         return url_path
 
+    # Only these prefixes are model traffic. Everything else (admin API, docs,
+    # health) must not reach user_activity_logs: those rows carry no model and
+    # would show up as "unknown" in Request Logs and the dashboard aggregates.
+    _LLM_PATH_PREFIXES = (
+        "/v1/", "/api/", "/claude/", "/codex/", "/cursor/",
+        "/openclaw/", "/grafana/", "/res/",
+    )
+    # Carve-outs inside /api/* that are not model traffic.
+    _NON_LLM_PATHS = ("/api/docs", "/api/redoc", "/api/openapi.json")
+
+    @classmethod
+    def _is_llm_request(cls, url_path: str) -> bool:
+        """True when the path is a model-serving endpoint (not admin/docs/health)."""
+        path = url_path.lower()
+        if any(path.startswith(p) for p in cls._NON_LLM_PATHS):
+            return False
+        return any(path.startswith(p) for p in cls._LLM_PATH_PREFIXES)
+
     def _emit(
         self,
         request: Request,
@@ -231,7 +258,11 @@ class ErrorOnlyLogMiddleware(BaseHTTPMiddleware):
         else:
             logger.warning("\n".join(msg_lines))
 
-        # Persist to Request Logs (async fire-and-forget)
+        # Persist to Request Logs (async fire-and-forget) — model traffic only.
+        # Other endpoints still get the server-log line above.
+        if not self._is_llm_request(str(request.url.path)):
+            return
+
         username = self._resolve_username_from_request(request)
         model_name = body_json.get("model") if body_json else None
         source = self._infer_source_from_request(request)

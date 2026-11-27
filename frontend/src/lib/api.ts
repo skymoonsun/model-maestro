@@ -892,8 +892,14 @@ export interface OllamaNodeResponse {
   id: number;
   name: string;
   base_url: string;
+  // Secrets are write-only: responses carry a fixed mask ("••••••••") where a
+  // value is stored, plus the *_set flags. Sending the mask back on update
+  // leaves the stored secret unchanged. Sensitive header values are masked too.
   api_key?: string | null;
   api_key_set: boolean;
+  aws_secret_key_set?: boolean;
+  aws_session_token_set?: boolean;
+  oauth_tokens_set?: boolean;
   priority: number;
   weight: number;
   is_active: boolean;

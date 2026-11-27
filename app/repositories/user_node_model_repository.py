@@ -101,7 +101,8 @@ class UserNodeModelRepository:
 
     async def has_any_node_model_restriction(self, user_id: int) -> bool:
         """Check if user has any node-model restrictions at all"""
+        # LIMIT 1: see UserNodeRepository.has_any_node_restriction.
         result = await self.session.execute(
-            select(UserNodeModel).where(UserNodeModel.user_id == user_id)
+            select(UserNodeModel.id).where(UserNodeModel.user_id == user_id).limit(1)
         )
         return result.scalar_one_or_none() is not None

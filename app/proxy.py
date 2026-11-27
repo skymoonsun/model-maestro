@@ -72,7 +72,27 @@ _CLIENT_HEADERS_BLOCKED_FOR_UPSTREAM = frozenset({
     "x-cluster-client-ip",
     "x-original-forwarded-for",
     "fastly-client-ip",
+    # Browser-only request context. Meaningless to an LLM upstream, and a
+    # request that claims a browser Origin from a server IP trips upstream WAFs.
+    "origin",
+    "referer",
+    "priority",
+    "dnt",
 })
+
+# Header families blocked by prefix: browser fetch metadata / client hints,
+# and agent-internal metadata (Kilo Code and similar) that must not leak upstream.
+_CLIENT_HEADER_PREFIXES_BLOCKED_FOR_UPSTREAM = ("sec-fetch-", "sec-ch-", "x-kilo-", "x-agent-")
+
+
+def _client_headers_for_upstream(client_headers: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """The subset of the client's request headers that may be forwarded to a node."""
+    return {
+        name: value
+        for name, value in (client_headers or {}).items()
+        if name.lower() not in _CLIENT_HEADERS_BLOCKED_FOR_UPSTREAM
+        and not name.lower().startswith(_CLIENT_HEADER_PREFIXES_BLOCKED_FOR_UPSTREAM)
+    }
 
 
 # Streaming activity tracker — background tasks check this to avoid interrupting streams
@@ -841,7 +861,7 @@ def parse_deepseek_tool_calls(content: str) -> Tuple[str, List[Dict[str, Any]], 
                 # Try JSON parse on the value
                 try:
                     elem_value = _json_loads(elem_value)
-                except (or_json_decode_error, ValueError):
+                except (_json_decode_error, ValueError):
                     pass
 
                 if tag_name == 'parameter' and name_attr:
@@ -1061,6 +1081,35 @@ class OllamaProxy:
                         return code
                     if isinstance(code, str) and code.isdigit():
                         return int(code)
+        except (_json_decode_error, TypeError, ValueError):
+            pass
+        return None
+
+    @staticmethod
+    def _usage_from_sse_chunk(chunk: bytes) -> Optional[Dict[str, int]]:
+        """Extract OpenAI-style token ``usage`` from an SSE chunk, if present.
+
+        Specialized providers (Bedrock / Cursor / Antigravity) report token
+        counts in a final ``usage`` chunk; reading it lets their streamed
+        requests be logged with real totals, like the generic upstream path.
+        """
+        try:
+            text = chunk.decode("utf-8", errors="replace")
+            for line in text.split("\n"):
+                line = line.strip()
+                if not line.startswith("data: ") or line == "data: [DONE]":
+                    continue
+                payload = _json_loads(line[6:])
+                if not isinstance(payload, dict):
+                    continue
+                usage = payload.get("usage")
+                if isinstance(usage, dict) and (
+                    usage.get("prompt_tokens") or usage.get("completion_tokens") or usage.get("total_tokens")
+                ):
+                    return {
+                        "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
+                        "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
+                    }
         except (_json_decode_error, TypeError, ValueError):
             pass
         return None
@@ -2563,11 +2612,15 @@ class OllamaProxy:
             original_model = data.get('model') or data.get('name')
             data = await self._resolve_model_groups(data)
 
-            # Check if original model was a group (for failover)
             if original_model:
+                # A "group request" is one *addressed to a group name*. A model
+                # that merely belongs to a group, requested by its own name, is a
+                # direct request: it must go through the user's node / node-model
+                # access control and normal (non-scoped) node selection.
+                is_group_request = model_group_manager.is_group(original_model)
+                # The group the model belongs to is still tracked for a direct
+                # member request: failover and system-prompt scoping use it.
                 original_group = self._find_group_for_model(original_model)
-                if original_group:
-                    is_group_request = True
 
         # Extract model name for node selection and logging
         model_name = None
@@ -3062,13 +3115,32 @@ class OllamaProxy:
                 if specialized is not None:
                     if isinstance(specialized, StreamingResponse):
                         upstream_error: Optional[int] = None
+                        specialized_usage: Dict[str, int] = {}
                         async for chunk in specialized.body_iterator:
                             err_code = self._sse_error_code_from_chunk(chunk)
                             if err_code is not None:
                                 upstream_error = err_code
                                 break
+                            chunk_usage = self._usage_from_sse_chunk(chunk)
+                            if chunk_usage:
+                                specialized_usage = chunk_usage
                             yield chunk
                         if upstream_error is None:
+                            # Specialized providers return before the generic
+                            # path's logging; log here or these requests never
+                            # reach the activity log.
+                            if username and current_model:
+                                await self._log_user_activity(
+                                    username=username,
+                                    model_name=current_model,
+                                    request_type=endpoint.replace('/api/', '').replace('/v1/', '') if endpoint != '/api/chat' else 'chat/completions',
+                                    prompt_tokens=specialized_usage.get("prompt_tokens", 0),
+                                    completion_tokens=specialized_usage.get("completion_tokens", 0),
+                                    status_code=200,
+                                    duration_ms=int((time.monotonic() - start_time) * 1000),
+                                    source=source or self._detect_request_source(endpoint),
+                                    url_path=url_path or endpoint,
+                                )
                             return
 
                         provider_label = current_node_type.capitalize()
@@ -3173,13 +3245,8 @@ class OllamaProxy:
                     if current_data.get("tools"):
                         logger.debug(f"[STREAM START] Tools provided: {[t.get('function', {}).get('name') for t in current_data.get('tools', [])]}")
 
-                    request_headers = {}
-                    if client_headers:
-                        # Filter: never forward client IP / CDN hop headers to upstream (see module doc).
-                        request_headers.update({
-                            k: v for k, v in client_headers.items()
-                            if k.lower() not in _CLIENT_HEADERS_BLOCKED_FOR_UPSTREAM
-                        })
+                    # Never forward client IP / CDN hop / browser headers upstream.
+                    request_headers = _client_headers_for_upstream(client_headers)
                     if current_headers:
                         # Filter out internal proxy directives (not for upstream)
                         upstream_headers = {k: v for k, v in current_headers.items() if k.lower() != 'x-skip-max-tokens-injection'}
@@ -3376,7 +3443,11 @@ class OllamaProxy:
                         is_kimi_model = 'kimi' in current_model.lower() or 'moonshot' in current_model.lower()
                         is_deepseek_model = 'deepseek' in current_model.lower() or 'ds-' in current_model.lower()
 
-                        async for chunk in resp.aiter_raw():
+                        # aiter_bytes, not aiter_raw: raw does not undo
+                        # Content-Encoding. A gzip-compressed SSE stream read raw
+                        # has no line starting with "data: ", so nothing is parsed
+                        # and the client gets an empty answer.
+                        async for chunk in resp.aiter_bytes():
                             if not chunk:
                                 continue
 
@@ -3798,6 +3869,12 @@ class OllamaProxy:
                                             if json_str:
                                                 try:
                                                     json_data = _json_loads(json_str)
+                                                    # Ollama reports token counts on its final
+                                                    # (done=true) line; without reading them the
+                                                    # activity row is logged with 0 tokens.
+                                                    if isinstance(json_data, dict) and json_data.get("done"):
+                                                        prompt_tokens = int(json_data.get("prompt_eval_count") or prompt_tokens or 0)
+                                                        completion_tokens = int(json_data.get("eval_count") or completion_tokens or 0)
                                                     mapped_data = await self._map_model_from_ollama(json_data)
                                                     yield _json_dumps(mapped_data) + b'\n'
                                                 except (_json_decode_error, UnicodeDecodeError) as e:
@@ -4106,6 +4183,22 @@ class OllamaProxy:
                     node_headers=current_headers,
                 )
                 if specialized is not None:
+                    # Specialized providers return before the generic path's
+                    # logging; log here or these requests never reach the
+                    # activity log.
+                    if username and current_model:
+                        usage = (specialized.get("usage") if isinstance(specialized, dict) else None) or {}
+                        await self._log_user_activity(
+                            username=username,
+                            model_name=current_model,
+                            request_type=endpoint.replace('/api/', '').replace('/v1/', '') if endpoint != '/api/chat' else 'chat/completions',
+                            prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
+                            completion_tokens=int(usage.get("completion_tokens", 0) or 0),
+                            status_code=200,
+                            duration_ms=int((time.monotonic() - start_time) * 1000),
+                            source=source or self._detect_request_source(endpoint),
+                            url_path=url_path or endpoint,
+                        )
                     return specialized
             except HTTPException as exc:
                 if exc.status_code < 400:
@@ -4200,13 +4293,8 @@ class OllamaProxy:
                     f"Sending request to {provider_label}: {current_url} (attempt {attempt + 1})"
                 )
 
-                request_headers = {}
-                if client_headers:
-                    # Filter: never forward client IP / CDN hop headers to upstream (see module doc).
-                    request_headers.update({
-                        k: v for k, v in client_headers.items()
-                        if k.lower() not in _CLIENT_HEADERS_BLOCKED_FOR_UPSTREAM
-                    })
+                # Never forward client IP / CDN hop / browser headers upstream.
+                request_headers = _client_headers_for_upstream(client_headers)
                 if current_headers:
                     # Filter out internal proxy directives (not for upstream)
                     upstream_headers = {k: v for k, v in current_headers.items() if k.lower() != 'x-skip-max-tokens-injection'}

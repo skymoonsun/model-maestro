@@ -1,5 +1,6 @@
 """JWT authentication middleware with admin and model access control"""
 
+import hmac
 from typing import Optional
 from fastapi import Header, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -12,6 +13,14 @@ from app.redis import CACHE_KEYS, CACHE_TTL
 
 security = HTTPBearer()
 settings = get_settings()
+
+
+def constant_time_equals(provided: str, expected: str) -> bool:
+    """Compare two secrets without leaking, through timing, where they differ.
+
+    Compared as UTF-8 bytes: ``hmac.compare_digest`` rejects non-ASCII ``str``.
+    """
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 async def get_current_user(
@@ -110,7 +119,7 @@ async def verify_admin(
     token = parts[1]
     
     # Check admin token
-    if token != settings.admin_token:
+    if not constant_time_equals(token, settings.admin_token):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid admin token"

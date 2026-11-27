@@ -36,6 +36,11 @@ def parse_set_cookie(set_cookie_header: str) -> Optional[str]:
     return "; ".join(cookies) if cookies else None
 
 
+def _cookie_names(cookie: str) -> list:
+    """Names of the cookies in a ``k=v; k2=v2`` string — safe to log, unlike the values."""
+    return [part.split("=", 1)[0].strip() for part in cookie.split(";") if "=" in part]
+
+
 def merge_cookie_into_headers(
     headers: Optional[Dict[str, str]], cookie: str
 ) -> Dict[str, str]:
@@ -138,20 +143,21 @@ async def refresh_waf_cookie(
                     continue
 
                 set_cookie = response.headers.get("set-cookie")
-                logger.info(f"[WAF] Raw Set-Cookie header: {set_cookie!r}")
+                logger.debug(f"[WAF] Set-Cookie header present: {bool(set_cookie)}")
                 if not set_cookie:
                     logger.warning(f"[WAF] Challenge status {last_status} but no Set-Cookie header on [{method}] {target_url}")
                     continue
 
                 cookie = parse_set_cookie(set_cookie)
-                logger.info(f"[WAF] Parsed cookie: {cookie!r}")
                 if not cookie:
-                    logger.warning(f"[WAF] Could not parse Set-Cookie: {set_cookie}")
+                    logger.warning(f"[WAF] Could not parse Set-Cookie header ({len(set_cookie)} chars)")
                     continue
+                logger.info(f"[WAF] Parsed cookie(s): {_cookie_names(cookie)}")
 
                 updated_headers = merge_cookie_into_headers(existing_headers, cookie)
                 logger.info(f"[WAF] Captured new cookie for {base_url} from [{method}] {target_url}")
-                logger.info(f"[WAF] Updated headers: {updated_headers}")
+                # Header names only: the values are the node's credentials.
+                logger.info(f"[WAF] Updated headers: {sorted(updated_headers)}")
                 return True, updated_headers, None
 
             return False, None, f"No WAF challenge cookie found after {len(probes)} attempts (last status: {last_status})"
