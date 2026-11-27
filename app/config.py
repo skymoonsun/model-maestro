@@ -781,6 +781,12 @@ class ModelMappingManager:
             ]
 
 
+# A group member may itself be a group; resolution recurses into the child
+# group. The bound keeps a cycle that slipped past the add-time guard from
+# recursing forever.
+_MAX_GROUP_NESTING_DEPTH = 8
+
+
 class ModelGroupManager:
     """
     Manage model groups for dynamic model selection with fallback chains.
@@ -917,6 +923,11 @@ class ModelGroupManager:
         if not members or not needs_vision:
             return None
 
+        # Members the admin marked as THE vision models of this group come first.
+        vision_sources = [m for m in members if getattr(m, "is_vision_source", False) is True]
+        if vision_sources:
+            return min(vision_sources, key=lambda m: m.priority)
+
         vision_members = [
             m
             for m in members
@@ -982,7 +993,10 @@ class ModelGroupManager:
             return selected
 
     async def resolve_model_with_metadata(
-        self, model_name: str, request_data: Optional[Dict[str, Any]] = None
+        self,
+        model_name: str,
+        request_data: Optional[Dict[str, Any]] = None,
+        _seen: Optional[set] = None,
     ) -> Tuple[str, Optional[List[int]], Optional[Dict[int, int]]]:
         """
         Resolve a group slug to a member ``model_display_name`` and that member's preferred nodes.
@@ -999,6 +1013,11 @@ class ModelGroupManager:
         **Load balancing**: regardless of strategy, ``preferred_node_ids`` are only those
         nodes linked to the **selected** member—not a union across all group members.
 
+        **Group-in-group**: if the selected member's ``model_display_name`` is itself a
+        group, resolution continues inside that child group (its own strategy, its own
+        members' preferred nodes). ``_seen`` and ``_MAX_GROUP_NESTING_DEPTH`` guard
+        against cycles; a group that cannot be resolved further is returned as its slug.
+
         Non-group ``model_name`` is returned unchanged with no preferred nodes.
 
         Returns:
@@ -1009,6 +1028,17 @@ class ModelGroupManager:
         # Not a group - return as-is (backward compatible)
         if model_name not in self._groups:
             return model_name, None, None
+
+        # Cycle / depth guard for nested groups.
+        if _seen is None:
+            _seen = set()
+        if model_name in _seen or len(_seen) >= _MAX_GROUP_NESTING_DEPTH:
+            logger.warning(
+                f"[ModelGroupManager] Group '{model_name}' nesting cycle or depth "
+                f"limit hit (seen={sorted(_seen)}); resolving to slug unchanged"
+            )
+            return model_name, None, None
+        _seen = _seen | {model_name}
 
         group_data = self._groups[model_name]
         group = group_data["group"]
@@ -1032,17 +1062,72 @@ class ModelGroupManager:
             selected = self._select_by_strategy(members, group.strategy, model_name)
 
         if selected:
-            pids = self.preferred_node_ids_for_member(selected)
-            overrides = self.node_priority_overrides_for_member(selected)
+            resolved, pids, overrides = await self._resolve_selected(selected, request_data, _seen)
             logger.info(
-                f"[ModelGroupManager] Group '{model_name}' -> '{selected.model_display_name}' "
+                f"[ModelGroupManager] Group '{model_name}' -> '{resolved}' "
                 f"(strategy={group.strategy}, vision={needs_vision}, "
                 f"preferred_node_ids={pids}, node_priority_overrides={overrides})"
             )
-            return selected.model_display_name, pids, overrides
+            return resolved, pids, overrides
 
         # Fallback: return group name (will be handled by model_mapper)
         return model_name, None, None
+
+    async def _resolve_selected(
+        self,
+        selected: Any,
+        request_data: Optional[Dict[str, Any]],
+        _seen: set,
+    ) -> Tuple[str, Optional[List[int]], Optional[Dict[int, int]]]:
+        """Turn a selected member into a concrete (model, preferred nodes, overrides).
+
+        A member that is itself a group is resolved through that child group.
+        The parent link's own preferred nodes are deliberately ignored then: a
+        group member routes through the child group, not through nodes
+        attached to the link.
+        """
+        name = selected.model_display_name
+        if name in self._groups:
+            return await self.resolve_model_with_metadata(name, request_data, _seen)
+        return (
+            name,
+            self.preferred_node_ids_for_member(selected),
+            self.node_priority_overrides_for_member(selected),
+        )
+
+    async def group_contains_transitively(self, start_group: str, target: str) -> bool:
+        """True if ``target`` is reachable as a (possibly nested) member of ``start_group``."""
+        await self.ensure_loaded()
+        stack = [start_group]
+        seen: set = set()
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            data = self._groups.get(current)
+            if not data:
+                continue
+            for member in data["members"]:
+                child = getattr(member, "model_display_name", None)
+                if child == target:
+                    return True
+                if child in self._groups:
+                    stack.append(child)
+        return False
+
+    async def would_create_cycle(self, parent_group: str, child_member: str) -> bool:
+        """True if adding ``child_member`` to ``parent_group`` would form a cycle.
+
+        A plain model can never create one. A group does, either by being the
+        parent itself or by already (transitively) containing the parent.
+        """
+        await self.ensure_loaded()
+        if child_member == parent_group:
+            return True
+        if child_member not in self._groups:
+            return False
+        return await self.group_contains_transitively(child_member, parent_group)
 
     async def resolve_model(
         self, model_name: str, request_data: Optional[Dict[str, Any]] = None
@@ -1063,7 +1148,8 @@ class ModelGroupManager:
         return resolved
 
     def get_fallback(
-        self, group_name: str, failed_model: str, tried_models: Optional[set] = None
+        self, group_name: str, failed_model: str, tried_models: Optional[set] = None,
+        needs_vision: bool = False,
     ) -> Optional[str]:
         """
         Get the next model from a group by priority order after a failure.
@@ -1071,10 +1157,16 @@ class ModelGroupManager:
         Iterates through all active members in priority order (lowest number first),
         skipping any model already in tried_models.
 
+        When ``needs_vision`` is set (the request carries images), members are
+        tried in three passes: ``is_vision_source`` members, then members
+        tagged "vision", then anyone left — a vision request is never
+        dead-ended just because no vision member remains.
+
         Args:
             group_name: Name of the group
             failed_model: The model that failed
             tried_models: Set of model names already tried (including the failed one)
+            needs_vision: Whether the request requires a vision-capable model
 
         Returns:
             Next model name or None if all members exhausted
@@ -1093,6 +1185,17 @@ class ModelGroupManager:
 
         # Try members in priority order, skipping already-tried models
         sorted_members = sorted(members, key=lambda m: m.priority)
+
+        if needs_vision:
+            for member in sorted_members:
+                if member.model_display_name not in skip and getattr(member, "is_vision_source", False) is True:
+                    return member.model_display_name
+            for member in sorted_members:
+                if member.model_display_name not in skip and (
+                    member.capability_tags and "vision" in member.capability_tags
+                ):
+                    return member.model_display_name
+
         for member in sorted_members:
             if member.model_display_name not in skip:
                 return member.model_display_name
@@ -1182,6 +1285,88 @@ class ModelGroupManager:
             if getattr(m, "model_display_name", None) == display_name:
                 return m
         return None
+
+    # ── Fail cache ──────────────────────────────────────────────────────────
+    # Opt-in per group. A node that fails a group member with a retryable
+    # error is remembered in Redis for ``fail_cache_ttl`` seconds; meanwhile
+    # the proxy leaves it out for that member instead of retrying it on every
+    # request. Entries are per (group, member, node): model-a failing on a
+    # node does not take that node away from model-b of the same group.
+
+    def is_fail_cache_enabled(self, group_name: Optional[str]) -> bool:
+        """Has this group opted in to the fail cache?"""
+        if not group_name:
+            return False
+        info = self._groups.get(group_name)
+        if not info:
+            return False
+        return bool(getattr(info["group"], "fail_cache_enabled", False))
+
+    def get_fail_cache_ttl(self, group_name: Optional[str]) -> int:
+        """Cooldown in seconds for this group's fail cache (default 600)."""
+        if not group_name:
+            return 600
+        info = self._groups.get(group_name)
+        if not info:
+            return 600
+        return getattr(info["group"], "fail_cache_ttl", 600) or 600
+
+    @staticmethod
+    def _fail_cache_key(group_name: str, member_name: str, base_url: str) -> str:
+        import hashlib
+        url_hash = hashlib.md5(base_url.encode()).hexdigest()[:12]
+        member_hash = hashlib.md5(member_name.encode()).hexdigest()[:8]
+        return f"fail_cache:{group_name}:{member_hash}:{url_hash}"
+
+    async def mark_node_failed(
+        self,
+        group_name: str,
+        base_url: str,
+        ttl: Optional[int] = None,
+        member_name: Optional[str] = None,
+    ) -> None:
+        """Remember that ``base_url`` just failed ``member_name`` of this group. Never raises."""
+        if not group_name or not base_url:
+            return
+        if not member_name:
+            member_name = "_any_"
+        if ttl is None:
+            ttl = self.get_fail_cache_ttl(group_name)
+        try:
+            from app.redis import redis_manager
+            if redis_manager and redis_manager.redis_client:
+                key = self._fail_cache_key(group_name, member_name, base_url)
+                await redis_manager.redis_client.setex(key, ttl, base_url)
+                logger.info(
+                    f"[FailCache] Marked node {base_url} as failed for group "
+                    f"'{group_name}' member '{member_name}' (TTL={ttl}s)"
+                )
+        except Exception as e:
+            logger.warning(f"[FailCache] Failed to mark node: {e}")
+
+    async def get_failed_nodes(self, group_name: str, member_name: Optional[str] = None) -> set:
+        """Base URLs currently cooling down for a group member (all members when none is given). Never raises."""
+        if not group_name:
+            return set()
+        try:
+            from app.redis import redis_manager
+            if not redis_manager or not redis_manager.redis_client:
+                return set()
+            if member_name:
+                import hashlib
+                member_hash = hashlib.md5(member_name.encode()).hexdigest()[:8]
+                pattern = f"fail_cache:{group_name}:{member_hash}:*"
+            else:
+                pattern = f"fail_cache:{group_name}:*"
+            failed = set()
+            async for key in redis_manager.redis_client.scan_iter(match=pattern, count=100):
+                val = await redis_manager.redis_client.get(key)
+                if val:
+                    failed.add(val if isinstance(val, str) else val.decode())
+            return failed
+        except Exception as e:
+            logger.warning(f"[FailCache] Failed to get failed nodes: {e}")
+            return set()
 
     def get_member_catalog_names(self, group_name: str) -> List[str]:
         """Member ``model_display_name`` values used to match node catalogs during LB."""

@@ -28,6 +28,8 @@ class ModelGroupRepository:
         list_in_catalog: bool = False,
         priority: int = 0,
         max_failover_retries: Optional[int] = None,
+        fail_cache_enabled: bool = False,
+        fail_cache_ttl: int = 600,
     ) -> ModelGroup:
         """Create a new model group"""
         group = ModelGroup(
@@ -38,6 +40,8 @@ class ModelGroupRepository:
             list_in_catalog=list_in_catalog,
             priority=priority,
             max_failover_retries=max_failover_retries,
+            fail_cache_enabled=fail_cache_enabled,
+            fail_cache_ttl=fail_cache_ttl,
         )
         self.session.add(group)
         await self.session.flush()
@@ -192,6 +196,7 @@ class ModelGroupRepository:
         is_metadata_source: bool = False,
         is_active: bool = True,
         preferred_node_ids: Optional[List[int]] = None,
+        is_vision_source: bool = False,
     ) -> Optional[ModelGroupMember]:
         """Add a member to a group"""
         group = await self.get_group_by_name(group_name)
@@ -207,6 +212,7 @@ class ModelGroupRepository:
             is_fallback=is_fallback,
             is_fallback_413=is_fallback_413,
             is_metadata_source=is_metadata_source,
+            is_vision_source=is_vision_source,
             is_active=is_active,
         )
         self.session.add(member)

@@ -17,6 +17,7 @@ import pytest
 from fastapi import HTTPException
 
 import app.auth as auth
+import app.proxy as proxy_module
 from app.config import model_group_manager
 from app.proxy import OllamaProxy
 from app.services.system_prompt_service import system_prompt_service
@@ -32,7 +33,10 @@ def harness(monkeypatch):
 
     monkeypatch.setattr(
         model_group_manager, "_groups",
-        {"grp": {"members": [SimpleNamespace(model_display_name="member-a")]}},
+        {"grp": {
+            "group": SimpleNamespace(name="grp", max_failover_retries=None, fail_cache_enabled=False),
+            "members": [SimpleNamespace(model_display_name="member-a")],
+        }},
     )
 
     async def noop(*a, **kw):
@@ -53,6 +57,7 @@ def harness(monkeypatch):
 
     async def dispatch(**kw):
         seen.dispatch_kwargs = kw
+        seen.group_fallback_ok = proxy_module._group_fallback_ok_ctx.get()
         return {"ok": True}
 
     async def check_node_access(username, node_id):
@@ -112,10 +117,11 @@ def test_direct_member_request_does_not_open_scoped_nodes(harness):
     assert harness.seen.dispatch_kwargs["exclude_scoped"] is True
 
 
-def test_direct_member_request_keeps_its_group_for_failover(harness):
+def test_direct_member_request_keeps_its_group_but_may_not_fall_back_to_other_members(harness):
     harness.send("member-a")
 
-    assert harness.seen.dispatch_kwargs["original_group"] == "grp"
+    assert harness.seen.dispatch_kwargs["original_group"] == "grp"  # still scopes system prompts
+    assert harness.seen.group_fallback_ok is False
 
 
 def test_group_request_still_bypasses_node_access_control(harness):
@@ -126,3 +132,4 @@ def test_group_request_still_bypasses_node_access_control(harness):
     assert harness.seen.select_kwargs["exclude_scoped"] is False
     assert harness.seen.dispatch_kwargs["bypass_node_access"] is True
     assert harness.seen.dispatch_kwargs["original_group"] == "grp"
+    assert harness.seen.group_fallback_ok is True

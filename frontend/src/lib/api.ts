@@ -1025,6 +1025,11 @@ export interface NodeMetrics {
   active_requests: number;
   total_requests_today: number;
   avg_response_time_ms: number | null;
+  // Lifetime counters; every upstream attempt on the node is counted.
+  total_requests?: number;
+  error_count?: number;
+  error_rate?: number;
+  last_request_at?: string | null;
 }
 
 // ==================== Model Group Types ====================
@@ -1037,6 +1042,8 @@ export interface ModelGroupMember {
   is_fallback: boolean;
   is_fallback_413: boolean;
   is_metadata_source: boolean;
+  /** Chosen first for requests that carry images. */
+  is_vision_source?: boolean;
   is_active: boolean;
   preferred_node_ids: number[];
 }
@@ -1051,6 +1058,9 @@ export interface ModelGroupSummary {
   priority: number;
   /** Overrides the gateway's default failover-retry cap for this group. null = use global default. */
   max_failover_retries: number | null;
+  /** Fail cache: a node that fails a member is skipped for that member for fail_cache_ttl seconds. */
+  fail_cache_enabled?: boolean;
+  fail_cache_ttl?: number;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -1072,6 +1082,8 @@ export type ModelGroupCreate = {
   list_in_catalog?: boolean;
   priority?: number;
   max_failover_retries?: number | null;
+  fail_cache_enabled?: boolean;
+  fail_cache_ttl?: number;
   members?: ModelGroupMemberCreate[];
 };
 
@@ -1083,6 +1095,8 @@ export type ModelGroupMemberCreate = {
   is_fallback?: boolean;
   is_fallback_413?: boolean;
   is_metadata_source?: boolean;
+  /** Omit on update to leave the stored value unchanged. */
+  is_vision_source?: boolean;
   is_active?: boolean;
   preferred_node_ids?: number[] | null;
   /** @deprecated use preferred_node_ids */

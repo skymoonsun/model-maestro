@@ -83,6 +83,8 @@ async def reorder_model_groups(
                     list_in_catalog=group.list_in_catalog,
                     priority=group.priority,
                     max_failover_retries=group.max_failover_retries,
+                    fail_cache_enabled=bool(getattr(group, "fail_cache_enabled", False)),
+                    fail_cache_ttl=getattr(group, "fail_cache_ttl", None) or 600,
                     created_at=group.created_at.isoformat() if group.created_at else None,
                     updated_at=group.updated_at.isoformat() if group.updated_at else None,
                 )
@@ -131,6 +133,15 @@ async def create_model_group(
                 detail=f"Model group '{request.name}' already exists"
             )
 
+        # A group cannot contain itself (it does not exist yet, so no other
+        # cycle is possible at this point).
+        for member_req in request.members or []:
+            if member_req.model_display_name == request.name:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Group '{request.name}' cannot be a member of itself."
+                )
+
         # Create group
         group = await repo.create_group(
             name=request.name,
@@ -140,6 +151,8 @@ async def create_model_group(
             list_in_catalog=request.list_in_catalog,
             priority=request.priority,
             max_failover_retries=request.max_failover_retries,
+            fail_cache_enabled=request.fail_cache_enabled,
+            fail_cache_ttl=request.fail_cache_ttl,
         )
 
         # Add members if provided
@@ -155,6 +168,7 @@ async def create_model_group(
                     is_fallback=member_req.is_fallback,
                     is_fallback_413=member_req.is_fallback_413,
                     is_metadata_source=member_req.is_metadata_source,
+                    is_vision_source=bool(member_req.is_vision_source),
                     is_active=member_req.is_active,
                     preferred_node_ids=member_req.preferred_node_ids,
                 )
@@ -192,6 +206,8 @@ async def list_model_groups(admin: str = Depends(verify_admin)):
                     list_in_catalog=group.list_in_catalog,
                     priority=group.priority,
                     max_failover_retries=group.max_failover_retries,
+                    fail_cache_enabled=bool(getattr(group, "fail_cache_enabled", False)),
+                    fail_cache_ttl=getattr(group, "fail_cache_ttl", None) or 600,
                     created_at=group.created_at.isoformat() if group.created_at else None,
                     updated_at=group.updated_at.isoformat() if group.updated_at else None,
                 )
@@ -280,6 +296,10 @@ async def update_model_group(
             update_data["priority"] = request.priority
         if request.max_failover_retries is not None:
             update_data["max_failover_retries"] = request.max_failover_retries
+        if request.fail_cache_enabled is not None:
+            update_data["fail_cache_enabled"] = request.fail_cache_enabled
+        if request.fail_cache_ttl is not None:
+            update_data["fail_cache_ttl"] = request.fail_cache_ttl
 
         # Apply any remaining updates
         if update_data:
@@ -420,6 +440,16 @@ async def add_group_member(
                 detail=f"Member '{request.model_display_name}' already exists in group '{name}'"
             )
 
+        # A member may itself be a group; reject self-containment and cycles.
+        if await model_group_manager.would_create_cycle(name, request.model_display_name):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"'{request.model_display_name}' cannot be added to '{name}' — "
+                    "it would create a group cycle."
+                ),
+            )
+
         member = await repo.add_member(
             group_name=name,
             model_display_name=request.model_display_name,
@@ -429,6 +459,7 @@ async def add_group_member(
             is_fallback=request.is_fallback,
             is_fallback_413=request.is_fallback_413,
             is_metadata_source=request.is_metadata_source,
+            is_vision_source=bool(request.is_vision_source),
             is_active=request.is_active,
             preferred_node_ids=request.preferred_node_ids,
         )
@@ -479,6 +510,18 @@ async def update_group_member(
 
         # Apply updates
         if request.model_display_name is not None:
+            # Pointing the member at a group must not create a cycle.
+            if (
+                request.model_display_name != member.model_display_name
+                and await model_group_manager.would_create_cycle(name, request.model_display_name)
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"'{request.model_display_name}' cannot be a member of '{name}' — "
+                        "it would create a group cycle."
+                    ),
+                )
             member.model_display_name = request.model_display_name
         if request.capability_tags is not None:
             member.capability_tags = request.capability_tags
@@ -492,6 +535,8 @@ async def update_group_member(
             member.is_fallback_413 = request.is_fallback_413
         if request.is_metadata_source is not None:
             member.is_metadata_source = request.is_metadata_source
+        if request.is_vision_source is not None:
+            member.is_vision_source = request.is_vision_source
         if request.is_active is not None:
             member.is_active = request.is_active
         if request.preferred_node_ids is not None:
@@ -568,6 +613,8 @@ async def _build_group_detail_response(
         list_in_catalog=group.list_in_catalog,
         priority=group.priority,
         max_failover_retries=group.max_failover_retries,
+        fail_cache_enabled=bool(getattr(group, "fail_cache_enabled", False)),
+        fail_cache_ttl=getattr(group, "fail_cache_ttl", None) or 600,
         created_at=created_at.isoformat() if created_at else None,
         updated_at=updated_at.isoformat() if updated_at else None,
         members=await _members_to_response(session, members),
@@ -603,6 +650,7 @@ async def _members_to_response(
             is_fallback=m.is_fallback,
             is_fallback_413=m.is_fallback_413,
             is_metadata_source=m.is_metadata_source,
+            is_vision_source=bool(getattr(m, "is_vision_source", False)),
             is_active=m.is_active,
             preferred_node_ids=by_mid.get(m.id, []),
         )

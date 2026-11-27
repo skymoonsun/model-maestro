@@ -1,7 +1,7 @@
 """Pydantic models for the application"""
 
 from typing import Optional, Any, Dict, List
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 
 class User(BaseModel):
@@ -864,6 +864,9 @@ class ModelGroupMemberRequest(BaseModel):
     is_fallback: bool = False
     is_fallback_413: bool = False
     is_metadata_source: bool = False
+    # Optional: this model is also the update body, and a client that does
+    # not know the flag must not reset it. None = false on create, unchanged on update.
+    is_vision_source: Optional[bool] = None
     is_active: bool = True
     preferred_node_ids: Optional[List[int]] = None
     preferred_node_id: Optional[int] = None  # deprecated: use preferred_node_ids
@@ -885,6 +888,10 @@ class ModelGroupCreateRequest(BaseModel):
     priority: int = 0
     # Overrides proxy.py's DEFAULT_MAX_FAILOVER_RETRIES for this group. None/0 = use global default.
     max_failover_retries: Optional[int] = None
+    # Fail cache: a node that fails a member is skipped for that member for
+    # fail_cache_ttl seconds.
+    fail_cache_enabled: bool = False
+    fail_cache_ttl: int = Field(default=600, ge=1)
     members: Optional[List[ModelGroupMemberRequest]] = None
 
 
@@ -897,6 +904,8 @@ class ModelGroupUpdateRequest(BaseModel):
     list_in_catalog: Optional[bool] = None
     priority: Optional[int] = None
     max_failover_retries: Optional[int] = None
+    fail_cache_enabled: Optional[bool] = None
+    fail_cache_ttl: Optional[int] = Field(default=None, ge=1)
 
 
 class ModelGroupMemberResponse(BaseModel):
@@ -909,6 +918,7 @@ class ModelGroupMemberResponse(BaseModel):
     is_fallback: bool = False
     is_fallback_413: bool = False
     is_metadata_source: bool = False
+    is_vision_source: bool = False
     is_active: bool = True
     preferred_node_ids: List[int] = []
 
@@ -923,6 +933,8 @@ class ModelGroupResponse(BaseModel):
     list_in_catalog: bool = False
     priority: int = 0
     max_failover_retries: Optional[int] = None
+    fail_cache_enabled: bool = False
+    fail_cache_ttl: int = 600
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
@@ -937,6 +949,8 @@ class ModelGroupDetailResponse(BaseModel):
     list_in_catalog: bool = False
     priority: int = 0
     max_failover_retries: Optional[int] = None
+    fail_cache_enabled: bool = False
+    fail_cache_ttl: int = 600
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     members: List[ModelGroupMemberResponse] = []

@@ -1,5 +1,6 @@
 """Repository for OllamaNode operations"""
 
+import logging
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 from sqlalchemy import select, and_, or_
@@ -7,6 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models_db import OllamaNode, NodeModel, NodeLoadMetric
+
+logger = logging.getLogger(__name__)
 
 
 class NodeRepository:
@@ -578,6 +581,69 @@ class NodeLoadMetricRepository:
             metric.active_requests -= 1
             await self.session.commit()
     
+    async def record_request(self, node_id: int, duration_ms: int, ok: bool) -> None:
+        """Count one upstream attempt against this node.
+
+        Called once per attempt, successful or not (see
+        ``OllamaProxy._record_node_metric_bg``). Updates the node's latest
+        metric row in place, creating it on the first request.
+        ``avg_response_time_ms`` is ``sum_response_time_ms // total_requests``.
+
+        Never raises: it runs fire-and-forget off the request path, and a
+        metrics write must never surface in a response.
+        """
+        try:
+            result = await self.session.execute(
+                select(NodeLoadMetric)
+                .where(NodeLoadMetric.node_id == node_id)
+                .order_by(NodeLoadMetric.recorded_at.desc())
+                .limit(1)
+            )
+            metric = result.scalar_one_or_none()
+
+            safe_duration = max(int(duration_ms or 0), 0)
+            now = datetime.now(timezone.utc)
+
+            if metric is None:
+                metric = NodeLoadMetric(
+                    node_id=node_id,
+                    active_requests=0,
+                    total_requests_today=1,
+                    total_requests=1,
+                    sum_response_time_ms=safe_duration,
+                    avg_response_time_ms=safe_duration,
+                    error_count=0 if ok else 1,
+                    last_request_at=now,
+                )
+                self.session.add(metric)
+            else:
+                metric.total_requests = (metric.total_requests or 0) + 1
+                metric.sum_response_time_ms = (metric.sum_response_time_ms or 0) + safe_duration
+                metric.avg_response_time_ms = metric.sum_response_time_ms // metric.total_requests
+                if not ok:
+                    metric.error_count = (metric.error_count or 0) + 1
+                metric.total_requests_today = (metric.total_requests_today or 0) + 1
+                metric.last_request_at = now
+
+            await self.session.commit()
+        except Exception as e:
+            logger.error(f"Error recording node request metric for node {node_id}: {e}")
+            try:
+                await self.session.rollback()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _counters(metric: NodeLoadMetric) -> Dict[str, Any]:
+        """Lifetime counters of a metric row, with the derived error rate."""
+        total_requests = metric.total_requests or 0
+        error_count = metric.error_count or 0
+        return {
+            "total_requests": total_requests,
+            "error_count": error_count,
+            "error_rate": (error_count / total_requests) if total_requests else 0.0,
+        }
+
     async def get_current_load(self, node_id: int) -> Optional[Dict[str, Any]]:
         """Get current load metric for a node"""
         result = await self.session.execute(
@@ -594,6 +660,8 @@ class NodeLoadMetricRepository:
                 "active_requests": metric.active_requests,
                 "total_requests_today": metric.total_requests_today,
                 "avg_response_time_ms": metric.avg_response_time_ms,
+                **self._counters(metric),
+                "last_request_at": metric.last_request_at.isoformat() if metric.last_request_at else None,
                 "recorded_at": metric.recorded_at.isoformat() if metric.recorded_at else None
             }
         return None
@@ -614,7 +682,8 @@ class NodeLoadMetricRepository:
             m.node_id: {
                 "active_requests": m.active_requests,
                 "total_requests_today": m.total_requests_today,
-                "avg_response_time_ms": m.avg_response_time_ms
+                "avg_response_time_ms": m.avg_response_time_ms,
+                **self._counters(m),
             }
             for m in metrics
         }

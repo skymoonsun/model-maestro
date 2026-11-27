@@ -668,7 +668,11 @@ async def get_node_metrics(
                 "node_id": node_id,
                 "active_requests": 0,
                 "total_requests_today": 0,
-                "avg_response_time_ms": None
+                "avg_response_time_ms": None,
+                "total_requests": 0,
+                "error_count": 0,
+                "error_rate": 0.0,
+                "last_request_at": None,
             }
         
         return metrics

@@ -356,8 +356,13 @@ class NodeLoadMetric(Base):
     node_id = Column(Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), nullable=False, index=True)
     active_requests = Column(Integer, default=0, nullable=False)
     total_requests_today = Column(Integer, default=0, nullable=False)
-    avg_response_time_ms = Column(Integer, nullable=True)  # Rolling average
+    avg_response_time_ms = Column(Integer, nullable=True)  # sum_response_time_ms // total_requests
     last_5_min_requests = Column(Integer, default=0, nullable=False)  # Rate limiting
+    # Lifetime counters, updated once per upstream attempt (record_request).
+    total_requests = Column(BigInteger, default=0, server_default="0", nullable=False)
+    sum_response_time_ms = Column(BigInteger, default=0, server_default="0", nullable=False)
+    error_count = Column(BigInteger, default=0, server_default="0", nullable=False)
+    last_request_at = Column(DateTime(timezone=True), nullable=True)
     cpu_usage = Column(Numeric(5, 2), nullable=True)  # CPU percentage
     memory_usage = Column(Numeric(5, 2), nullable=True)  # Memory percentage
     recorded_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
@@ -407,6 +412,11 @@ class ModelGroup(Base):
     # Overrides proxy.py's DEFAULT_MAX_FAILOVER_RETRIES for requests routed through
     # this group. NULL (or <=0) means "use the global default".
     max_failover_retries = Column(Integer, nullable=True)
+    # Fail cache: when enabled, a node that fails a group member with a
+    # retryable error is remembered in Redis for `fail_cache_ttl` seconds and
+    # skipped for that member meanwhile, instead of being retried per request.
+    fail_cache_enabled = Column(Boolean, default=False, nullable=False, server_default='false')
+    fail_cache_ttl = Column(Integer, default=600, nullable=False, server_default='600')  # seconds
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
@@ -430,6 +440,9 @@ class ModelGroupMember(Base):
     is_fallback = Column(Boolean, default=False, nullable=False)
     is_fallback_413 = Column(Boolean, default=False, nullable=False)  # If true: use this member as 413 fallback for the group
     is_metadata_source = Column(Boolean, default=False, nullable=False)  # If true: group's model-list entry inherits this member's metadata (details/size/context)
+    # If true: this member is chosen first for requests that carry images,
+    # before other members that are merely tagged "vision".
+    is_vision_source = Column(Boolean, default=False, nullable=False, server_default='false')
     is_active = Column(Boolean, default=True, nullable=False)
 
     # Relationships

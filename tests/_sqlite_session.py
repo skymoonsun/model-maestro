@@ -27,6 +27,9 @@ class AsyncSessionAdapter:
     async def flush(self):
         self._session.flush()
 
+    async def rollback(self):
+        self._session.rollback()
+
     def add(self, obj):
         self._session.add(obj)
 
