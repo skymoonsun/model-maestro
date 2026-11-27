@@ -11,7 +11,7 @@ model_group_member_nodes = Table(
     "model_group_member_nodes",
     Base.metadata,
     Column("member_id", Integer, ForeignKey("model_group_members.id", ondelete="CASCADE"), primary_key=True),
-    Column("node_id", Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), primary_key=True),
+    Column("node_id", Integer, ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True),
     # Per-member node priority (higher = preferred). 0 = unset → fall back to the
     # node's own global priority. When the user orders preferred nodes (drag-sort),
     # these become distinct positive values and override the global node priority
@@ -23,7 +23,7 @@ model_mapping_nodes = Table(
     "model_mapping_nodes",
     Base.metadata,
     Column("mapping_id", Integer, ForeignKey("model_mappings.id", ondelete="CASCADE"), primary_key=True),
-    Column("node_id", Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), primary_key=True),
+    Column("node_id", Integer, ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True),
 )
 
 
@@ -92,7 +92,7 @@ class UserNode(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    node_id = Column(Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), nullable=False)
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     # Relationships
@@ -113,7 +113,7 @@ class UserNodeModel(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    node_id = Column(Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), nullable=False)
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
     model_name = Column(String(255), nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
@@ -285,7 +285,7 @@ class AuditLog(Base):
 
 class OllamaNode(Base):
     """Ollama server node for load balancing"""
-    __tablename__ = "ollama_nodes"
+    __tablename__ = "nodes"
     
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(255), unique=True, nullable=False, index=True)  # "main-server", "backup-1"
@@ -294,7 +294,7 @@ class OllamaNode(Base):
     priority = Column(Integer, default=0)  # Higher = preferred (fallback order)
     weight = Column(Integer, default=100)  # Load balancing weight
     is_active = Column(Boolean, default=True, nullable=False)
-    node_type = Column(String(50), default='ollama', nullable=False)  # 'ollama', 'vllm', 'antigravity', 'bedrock', 'cursor'
+    node_type = Column(String(50), default='ollama', nullable=False)  # 'ollama', 'vllm', 'openai', 'antigravity', 'bedrock', 'cursor'
     warmup_enabled = Column(Boolean, default=True, nullable=False, server_default='true')  # Enable model warmup for this node
     auto_sync_enabled = Column(Boolean, default=True, nullable=False, server_default='true')  # Include in background model discovery sync
     code = Column(String(30), unique=True, nullable=True, index=True)  # Short routing code e.g. "trmix", "us-east-1"
@@ -326,7 +326,7 @@ class NodeModel(Base):
     __tablename__ = "node_models"
     
     id = Column(Integer, primary_key=True, index=True)
-    node_id = Column(Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), nullable=False, index=True)
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False, index=True)
     model_name = Column(String(255), nullable=False, index=True)  # Real model name (glm-5:cloud)
     model_size = Column(BigInteger, nullable=True)  # Model size in bytes
     model_family = Column(String(100), nullable=True)  # "glm", "qwen", "llama"
@@ -353,7 +353,7 @@ class NodeLoadMetric(Base):
     __tablename__ = "node_load_metrics"
     
     id = Column(Integer, primary_key=True, index=True)
-    node_id = Column(Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), nullable=False, index=True)
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False, index=True)
     active_requests = Column(Integer, default=0, nullable=False)
     total_requests_today = Column(Integer, default=0, nullable=False)
     avg_response_time_ms = Column(Integer, nullable=True)  # sum_response_time_ms // total_requests
@@ -380,7 +380,7 @@ class ModelRoutingRule(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     model_pattern = Column(String(255), nullable=False, index=True)  # "glm-*" or "qwen3-coder:*"
-    preferred_node_id = Column(Integer, ForeignKey("ollama_nodes.id", ondelete="SET NULL"), nullable=True)
+    preferred_node_id = Column(Integer, ForeignKey("nodes.id", ondelete="SET NULL"), nullable=True)
     fallback_node_ids = Column(ARRAY(Integer), nullable=True)  # [2, 3] - fallback order
     load_balance_strategy = Column(String(50), default='least_loaded')  # 'round_robin', 'weighted', 'least_loaded'
     is_active = Column(Boolean, default=True, nullable=False)

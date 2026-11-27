@@ -40,6 +40,18 @@ from app.user_manager import user_manager
 from app.auth import get_current_user
 from app.google_proxy import proxy_antigravity_request
 from app.services import attempt_trail
+from app.upstream_urls import (
+    base_url_from_request_url,
+    compose_upstream_url as _compose_upstream_url,
+    is_openai_compatible,
+    norm_base_for_match,
+    same_base,
+)
+
+
+def _node_provider_label(node_type: Optional[str]) -> str:
+    """Short provider name for log lines."""
+    return {"vllm": "vLLM", "openai": "OpenAI"}.get(node_type or "", "Ollama")
 
 logger = logging.getLogger(__name__)
 
@@ -1212,9 +1224,12 @@ class OllamaProxy:
 
     @staticmethod
     def _base_url_from_request_url(request_url: str, endpoint: str, fallback: str = "") -> str:
-        if endpoint and endpoint in request_url:
-            return request_url.rsplit(endpoint, 1)[0]
-        return fallback
+        """Recover the node's base from a composed upstream URL.
+
+        May lack the base's trailing version segment — compare with
+        ``same_base``, never ``==`` (see app/upstream_urls.py).
+        """
+        return base_url_from_request_url(request_url, endpoint, fallback)
 
     @staticmethod
     def _sse_error_code_from_chunk(chunk: bytes) -> Optional[int]:
@@ -1443,7 +1458,7 @@ class OllamaProxy:
                 f"[FailCache] Fallback member '{fallback_model}' excluding "
                 f"{len(fallback_cooling)} cooling node(s)"
             )
-        current_url = f"{new_base_url}{endpoint}"
+        current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
         current_data = await self._rebind_body_to_node(current_data, rsnap, new_base_url)
         logger.info(
             f"[FAILOVER] Retrying with fallback model {fallback_model} (attempt {attempt + 2})"
@@ -1482,7 +1497,7 @@ class OllamaProxy:
             async with async_session_maker() as session:
                 node_repo = NodeRepository(session)
                 for node in await node_repo.list_active():
-                    if node.base_url == base_url:
+                    if same_base(node.base_url, base_url):
                         return node
         except Exception as e:
             logger.debug(f"[LB] Node lookup failed for {base_url}: {e}")
@@ -1586,7 +1601,7 @@ class OllamaProxy:
                 node_repo = NodeRepository(session)
                 nodes = await node_repo.list_active()
                 for n in nodes:
-                    if n.base_url == base_url:
+                    if same_base(n.base_url, base_url):
                         return n.id
         except Exception:
             pass
@@ -1908,9 +1923,12 @@ class OllamaProxy:
 
             # Filter out excluded nodes
             if exclude_nodes:
+                # Tried nodes are named by an address recovered from the request
+                # URL, which may lack the version segment the stored base has.
+                excluded = {norm_base_for_match(u) for u in exclude_nodes}
                 filtered_nodes = [
                     n for n in nodes
-                    if n.get('base_url') not in exclude_nodes
+                    if norm_base_for_match(n.get('base_url')) not in excluded
                 ]
                 if filtered_nodes:
                     nodes = filtered_nodes
@@ -2688,7 +2706,7 @@ class OllamaProxy:
                 node_repo = NodeRepository(session)
                 nodes = await node_repo.list_active()
                 for n in nodes:
-                    if n.base_url == base_url:
+                    if same_base(n.base_url, base_url):
                         return n.id
         except Exception as e:
             logger.warning(f"[LB] Error resolving node id for base_url: {e}")
@@ -2710,7 +2728,7 @@ class OllamaProxy:
                 node_repo = NodeRepository(session)
                 nodes = await node_repo.list_active()
                 for n in nodes:
-                    if n.base_url == base_url:
+                    if same_base(n.base_url, base_url):
                         return {"id": n.id, "name": n.name, "code": n.code}
         except Exception as e:
             logger.warning(f"[LB] Error resolving node identity for base_url: {e}")
@@ -3108,7 +3126,7 @@ class OllamaProxy:
                 detail=f"Model '{model_name}' is not available"
             )
 
-        url = f"{base_url}{endpoint}"
+        url = _compose_upstream_url(base_url, endpoint, node_type)
         if base_url:
             tried_nodes.add(base_url)
 
@@ -3159,7 +3177,7 @@ class OllamaProxy:
         # Antigravity / Bedrock routing runs inside failover wrappers via _try_specialized_node_proxy.
 
         # vLLM nodes don't support Ollama-specific parameters
-        if node_type == 'vllm' and isinstance(data, dict):
+        if is_openai_compatible(node_type) and isinstance(data, dict):
             data = data.copy()
             data.pop('keep_alive', None)
             if isinstance(data.get('options'), dict):
@@ -3481,7 +3499,7 @@ class OllamaProxy:
                                 f"[NODE RETRY] {current_base_url} → {new_base_url} "
                                 f"({new_node_type}) model={current_model}"
                             )
-                            current_url = f"{new_base_url}{endpoint}"
+                            current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                             current_api_key = new_api_key
                             current_headers = new_headers
                             current_node_type = new_node_type
@@ -3621,7 +3639,7 @@ class OllamaProxy:
                                     f"[NODE RETRY] {current_base_url} → {new_base_url} "
                                     f"({new_node_type}) model={current_model}"
                                 )
-                                current_url = f"{new_base_url}{endpoint}"
+                                current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                                 current_api_key = new_api_key
                                 current_headers = new_headers
                                 current_node_type = new_node_type
@@ -3706,12 +3724,12 @@ class OllamaProxy:
 
                     # Log full outgoing request body and headers for debugging (debug level only)
                     if wire_data:
-                        _provider_label = 'vLLM' if current_node_type == 'vllm' else 'Ollama'
+                        _provider_label = _node_provider_label(current_node_type)
                         logger.debug(f"[OUTGOING] {_provider_label} request body: {_json_dumps(wire_data, indent=True).decode()}")
                     logger.debug(f"[OUTGOING] request headers: {request_headers}")
 
                     async with client.stream("POST", current_url, json=wire_data, headers=request_headers) as resp:
-                        provider_label = 'vLLM' if current_node_type == 'vllm' else 'Ollama'
+                        provider_label = _node_provider_label(current_node_type)
                         if resp.status_code >= 400:
                             logger.warning(f"[STREAM] {provider_label} response status: {resp.status_code}")
                         else:
@@ -3723,7 +3741,7 @@ class OllamaProxy:
                             # Before failover, try refreshing the WAF cookie on the same node
                             if auto_cookie_refresh and resp.status_code in (302, 401, 403, 405, 407) and attempt < max_failover_retries:
                                 from app.waf_cookie_handler import refresh_waf_cookie
-                                current_base_url = current_url.rsplit(endpoint, 1)[0] if endpoint in current_url else base_url
+                                current_base_url = self._base_url_from_request_url(current_url, endpoint, base_url)
                                 refreshed, updated_headers, refresh_error = await refresh_waf_cookie(
                                     base_url=current_base_url,
                                     api_key=current_api_key,
@@ -3795,7 +3813,7 @@ class OllamaProxy:
                                         f"[NODE RETRY] {current_base_url} → {new_base_url} "
                                         f"({new_node_type}) model={current_model}"
                                     )
-                                    current_url = f"{new_base_url}{endpoint}"
+                                    current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                                     current_api_key = new_api_key
                                     current_headers = new_headers
                                     current_node_type = new_node_type
@@ -3856,7 +3874,7 @@ class OllamaProxy:
                                 )
                                 logger.warning(f"[CONTEXT OVERFLOW] Model context limit reached: {error_msg}")
                             else:
-                                provider_label = 'vLLM' if current_node_type == 'vllm' else 'Ollama'
+                                provider_label = _node_provider_label(current_node_type)
                                 friendly_msg = f"{provider_label} upstream error: {error_msg}"
 
                             error_response = {
@@ -4442,14 +4460,14 @@ class OllamaProxy:
                     # === NODE-LEVEL RETRY ===
                     # Try the same model on a different node first
                     if attempt < max_failover_retries:
-                        current_base_url = current_url.rsplit(endpoint, 1)[0] if endpoint in current_url else base_url
+                        current_base_url = self._base_url_from_request_url(current_url, endpoint, base_url)
                         tried_nodes.add(current_base_url)
                         await self._mark_node_fail_cache(
                             original_group, current_base_url, 503,
                             member_name=self._fail_cache_member(rsnap, current_model),
                         )
 
-                        new_base_url, new_api_key, new_node_type, _, _ = await self._select_node_url(
+                        new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                             current_model, exclude_nodes=list(tried_nodes),
                             exclude_scoped=exclude_scoped,
                             allowed_node_ids=allowed_node_ids,
@@ -4468,8 +4486,9 @@ class OllamaProxy:
                                 f"[NODE RETRY] {current_base_url} → {new_base_url} "
                                 f"({new_node_type}) model={current_model}"
                             )
-                            current_url = f"{new_base_url}{endpoint}"
+                            current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                             current_api_key = new_api_key
+                            current_headers = new_headers
                             current_node_type = new_node_type
                             current_data = await self._rebind_body_to_node(
                                 current_data, rsnap, new_base_url
@@ -4512,7 +4531,7 @@ class OllamaProxy:
 
                             fb_display = current_data.get('model') or current_data.get('name')
                             fb_allowed, fb_overrides = self._prepare_routing_allowed(current_data, fb_display)
-                            new_base_url, new_api_key, _, _, _ = await self._select_node_url(
+                            new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                                 fb_display or fallback_model,
                                 exclude_scoped=exclude_scoped,
                                 allowed_node_ids=fb_allowed,
@@ -4523,10 +4542,12 @@ class OllamaProxy:
                                 logger.warning(f"[FAILOVER] User '{username}' denied access to fallback node {new_base_url}, skipping")
                                 tried_nodes.add(new_base_url)
                                 new_base_url = None
-                            current_url = f"{new_base_url}{endpoint}" if new_base_url else ""
+                            current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type) if new_base_url else ""
                             if new_base_url:
                                 tried_nodes.add(new_base_url)
                                 current_api_key = new_api_key
+                                current_headers = new_headers
+                                current_node_type = new_node_type
                                 allowed_node_ids = fb_allowed
                                 current_data = await self._rebind_body_to_node(
                                     current_data, rsnap, new_base_url
@@ -4673,7 +4694,7 @@ class OllamaProxy:
             client = await self._get_http_client()
             current_model = current_data.get('model') or model_name or 'unknown'
             current_base_url = self._base_url_from_request_url(
-                current_url, endpoint, url.rsplit(endpoint, 1)[0] if endpoint in url else ""
+                current_url, endpoint, self._base_url_from_request_url(url, endpoint, "")
             )
 
             try:
@@ -4762,7 +4783,7 @@ class OllamaProxy:
                             f"[NODE RETRY] {current_base_url} → {new_base_url} "
                             f"({new_node_type}) model={current_model}"
                         )
-                        current_url = f"{new_base_url}{endpoint}"
+                        current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                         current_api_key = new_api_key
                         current_headers = new_headers
                         current_node_type = new_node_type
@@ -4806,7 +4827,7 @@ class OllamaProxy:
                 raise
 
             try:
-                provider_label = 'vLLM' if current_node_type == 'vllm' else 'Ollama'
+                provider_label = _node_provider_label(current_node_type)
                 logger.info(
                     f"Sending request to {provider_label}: {current_url} (attempt {attempt + 1})"
                 )
@@ -4828,7 +4849,7 @@ class OllamaProxy:
 
                 # Log full outgoing request body and headers for debugging (debug level only)
                 if wire_data:
-                    _provider_label = 'vLLM' if current_node_type == 'vllm' else 'Ollama'
+                    _provider_label = _node_provider_label(current_node_type)
                     logger.debug(f"[OUTGOING] {_provider_label} request body: {_json_dumps(wire_data, indent=True).decode()}")
                 logger.debug(f"[OUTGOING] request headers: {request_headers}")
 
@@ -4847,7 +4868,9 @@ class OllamaProxy:
                     # Before failover, try refreshing the WAF cookie on the same node
                     if auto_cookie_refresh and response.status_code in (302, 401, 403, 405, 407) and attempt < max_failover_retries:
                         from app.waf_cookie_handler import refresh_waf_cookie
-                        current_base_url = current_url.rsplit(endpoint, 1)[0] if endpoint in current_url else url.rsplit(endpoint, 1)[0]
+                        current_base_url = self._base_url_from_request_url(
+                            current_url, endpoint, self._base_url_from_request_url(url, endpoint, "")
+                        )
                         refreshed, updated_headers, refresh_error = await refresh_waf_cookie(
                             base_url=current_base_url,
                             api_key=current_api_key,
@@ -4906,7 +4929,7 @@ class OllamaProxy:
                                 f"[NODE RETRY] {current_base_url} → {new_base_url} "
                                 f"({new_node_type}) model={current_model}"
                             )
-                            current_url = f"{new_base_url}{endpoint}"
+                            current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                             current_api_key = new_api_key
                             current_headers = new_headers
                             current_node_type = new_node_type
@@ -5049,7 +5072,7 @@ class OllamaProxy:
                         member_name=self._fail_cache_member(rsnap, current_model),
                     )
 
-                    new_base_url, new_api_key, new_node_type, _, _ = await self._select_node_url(
+                    new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                         current_model, exclude_nodes=list(tried_nodes),
                         exclude_scoped=exclude_scoped,
                         allowed_node_ids=allowed_node_ids,
@@ -5068,8 +5091,9 @@ class OllamaProxy:
                             f"[NODE RETRY] {current_base_url} → {new_base_url} "
                             f"({new_node_type}) model={current_model}"
                         )
-                        current_url = f"{new_base_url}{endpoint}"
+                        current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                         current_api_key = new_api_key
+                        current_headers = new_headers
                         current_node_type = new_node_type
                         current_data = await self._rebind_body_to_node(
                             current_data, rsnap, new_base_url
@@ -5115,7 +5139,7 @@ class OllamaProxy:
 
                         fb_display = current_data.get('model') or current_data.get('name')
                         fb_allowed, fb_overrides = self._prepare_routing_allowed(current_data, fb_display)
-                        new_base_url, new_api_key, _, _, _ = await self._select_node_url(
+                        new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                             fb_display or fallback_model,
                             exclude_scoped=exclude_scoped,
                             allowed_node_ids=fb_allowed,
@@ -5126,10 +5150,12 @@ class OllamaProxy:
                             logger.warning(f"[FAILOVER] User '{username}' denied access to fallback node {new_base_url}, skipping")
                             tried_nodes.add(new_base_url)
                             new_base_url = None
-                        current_url = f"{new_base_url}{endpoint}" if new_base_url else ""
+                        current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type) if new_base_url else ""
                         if new_base_url:
                             tried_nodes.add(new_base_url)
                             current_api_key = new_api_key
+                            current_headers = new_headers
+                            current_node_type = new_node_type
                             allowed_node_ids = fb_allowed
                             current_data = await self._rebind_body_to_node(
                                 current_data, rsnap, new_base_url

@@ -238,7 +238,7 @@ class ModelMappingResponse(BaseModel):
     node_types: Optional[List[str]] = None
     node_id: Optional[int] = None  # ilk node (geriye dönük uyumluluk)
     node_name: Optional[str] = None
-    node_type: Optional[str] = None  # 'ollama' | 'vllm'
+    node_type: Optional[str] = None  # 'ollama' | 'vllm' | 'openai'
     context_length: Optional[int] = None  # Token cinsinden (e.g., 202752)
     context_length_display: Optional[str] = None  # İnsan-dostu format (e.g., "198K")
     capabilities: Optional[List[str]] = None  # ["completion", "tools", "thinking", "vision"]

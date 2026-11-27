@@ -17,6 +17,8 @@ request (``start()`` not called) nothing is recorded.
 from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
+from app.upstream_urls import norm_base_for_match
+
 _MAX_ENTRIES = 16
 _MAX_SUMMARY = 700
 
@@ -28,6 +30,12 @@ _names_ctx: ContextVar[Optional[Dict[str, str]]] = ContextVar("maestro_attempt_n
 
 def _host(url: Optional[str]) -> str:
     return (url or "?").split("://", 1)[-1].rstrip("/")
+
+
+def _name_key(url: Optional[str]) -> str:
+    # The failing attempt knows an address recovered from the request URL,
+    # which may lack the version segment of the node's stored base_url.
+    return _host(norm_base_for_match(url))
 
 
 def start() -> None:
@@ -52,7 +60,7 @@ def note_node(base_url: Optional[str], name: Optional[str]) -> None:
     """Remember a node's name for the address it was selected at."""
     names = _names_ctx.get()
     if names is not None and base_url and name:
-        names[_host(base_url)] = name
+        names[_name_key(base_url)] = name
 
 
 # Provider errors that mean "this account has no credit / quota / billing".
@@ -85,8 +93,7 @@ def is_account_level_failure(status: Optional[int], detail: Optional[str]) -> bo
 
 def record_upstream(model: Optional[str], host: Optional[str], status: Optional[int], reason: Optional[str]) -> None:
     """Record one failed upstream attempt."""
-    where = _host(host)
-    where = (_names_ctx.get() or {}).get(where, where)
+    where = (_names_ctx.get() or {}).get(_name_key(host), _host(host))
     _add({
         "kind": "upstream",
         "model": model,

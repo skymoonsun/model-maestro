@@ -23,6 +23,7 @@ from fastapi.responses import StreamingResponse
 
 from app.auth import verify_admin
 from app.config import get_settings, model_mapper, format_context_length
+from app.upstream_urls import OPENAI_COMPATIBLE_NODE_TYPES, compose_upstream_url, is_openai_compatible
 from app.models import (
     ModelPullRequest,
     OllamaModelListItem,
@@ -242,7 +243,7 @@ async def list_vllm_models(admin: str = Depends(verify_admin)):
             .join(OllamaNode, NodeModel.node_id == OllamaNode.id)
             .where(
                 and_(
-                    OllamaNode.node_type == 'vllm',
+                    OllamaNode.node_type.in_(OPENAI_COMPATIBLE_NODE_TYPES),
                     OllamaNode.is_active == True,
                 )
             )
@@ -814,7 +815,7 @@ async def _sync_target_for(mapping: Any, session: Any) -> Dict[str, Any]:
             if not nodes:
                 continue
             ollama_nodes = [n for n in nodes if n.get('node_type') == 'ollama']
-            vllm_nodes = [n for n in nodes if n.get('node_type') == 'vllm']
+            vllm_nodes = [n for n in nodes if is_openai_compatible(n.get('node_type'))]
             chosen = ollama_nodes[0] if ollama_nodes else (vllm_nodes[0] if vllm_nodes else nodes[0])
             return {
                 "base_url": chosen["base_url"].rstrip("/"),
@@ -836,11 +837,12 @@ async def _fetch_mapping_meta(client: httpx.AsyncClient, mapping: Any, target: D
     status and a transport error when it does not answer at all.
     """
     base_url = target["base_url"]
-    if target["node_type"] == 'vllm':
+    if is_openai_compatible(target["node_type"]):
         node = target["node"]
         api_key = node.get('api_key') if node else None
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        response = await client.get(f"{base_url}/v1/models", headers=headers, timeout=15)
+        models_url = compose_upstream_url(base_url, "/v1/models", target["node_type"])
+        response = await client.get(models_url, headers=headers, timeout=15)
         response.raise_for_status()
         max_model_len = None
         for m in response.json().get("data", []):
@@ -983,7 +985,7 @@ async def sync_vllm_meta(admin: str = Depends(verify_admin)):
 
         # Get all active vLLM nodes
         vllm_nodes = await node_repo.get_nodes_with_models()
-        vllm_nodes = [n for n in vllm_nodes if n.get('node_type') == 'vllm']
+        vllm_nodes = [n for n in vllm_nodes if is_openai_compatible(n.get('node_type'))]
 
         async with httpx.AsyncClient(timeout=15) as client:
             for node_info in vllm_nodes:
@@ -996,7 +998,7 @@ async def sync_vllm_meta(admin: str = Depends(verify_admin)):
 
                 try:
                     response = await client.get(
-                        f"{base_url}/v1/models",
+                        compose_upstream_url(base_url, "/v1/models", node_info.get('node_type') or 'vllm'),
                         headers=headers,
                         timeout=15
                     )

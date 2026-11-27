@@ -103,6 +103,7 @@ For a more detailed setup guide, see [`docs/SETUP.md`](docs/SETUP.md).
 - **Antigravity Support** — Google v1internal API proxy via OAuth 2.0. Access Gemini and Claude models through Google's infrastructure as a first-class provider alongside Ollama and vLLM.
 - **AWS Bedrock Support** — Native AWS Bedrock Converse API node type with automatic credential forwarding, image input and streaming support.
 - **vLLM Support** — Native vLLM (OpenAI-compatible) node type with automatic health checks, model discovery and `Authorization: Bearer` header forwarding.
+- **OpenAI-Compatible Providers** — The `openai` node type takes the provider's API root as its base URL (`https://api.openai.com/v1`, `https://api.deepinfra.com/v1/openai`, `https://api.perplexity.ai`), so providers whose API does not live under `<host>/v1` work without a rewrite proxy.
 - **Cursor AI Support** — Connect Cursor API keys via the `cursor` node type. Automatically routes OpenAI-compatible requests to Cursor's backend (StandardAgents proxy or Cursor directly) with health checks and model discovery.
 - **Public Tunnel** — One-click Cloudflare (quick or named tunnel) and ngrok integration to expose your local API publicly without manual setup.
 - **Model Groups** — Group models into logical units with fallback chains. Requests dynamically resolve to the best member based on capability tags (vision, tools) and strategy.

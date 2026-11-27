@@ -6,6 +6,8 @@ from typing import List, Dict, Any, Optional, Tuple
 from datetime import datetime
 import httpx
 
+from app.upstream_urls import compose_upstream_url, is_openai_compatible
+
 from app.repositories.node_repository import (
     NodeRepository,
     NodeModelRepository,
@@ -73,7 +75,7 @@ class NodeManager:
             base_url: Node base URL
             api_key: Optional API key
             timeout: Request timeout
-            node_type: 'ollama', 'vllm', 'antigravity', or 'bedrock'
+            node_type: 'ollama', 'vllm', 'openai', 'antigravity', 'bedrock' or 'cursor'
             headers: Optional custom headers
             oauth_tokens: Google OAuth tokens (for antigravity)
             project_id: Google project ID (for antigravity)
@@ -143,8 +145,8 @@ class NodeManager:
             # Use custom health check URL if provided, otherwise fall back to node type default
             if health_check_url:
                 health_url = health_check_url
-            elif node_type == 'vllm':
-                health_url = f"{base_url.rstrip('/')}/v1/models"
+            elif is_openai_compatible(node_type):
+                health_url = compose_upstream_url(base_url, "/v1/models", node_type)
             else:
                 health_url = f"{base_url.rstrip('/')}/api/tags"
 
@@ -216,7 +218,7 @@ class NodeManager:
             base_url: Node base URL
             api_key: Optional API key
             timeout: Request timeout
-            node_type: 'ollama', 'vllm', 'antigravity', or 'bedrock'
+            node_type: 'ollama', 'vllm', 'openai', 'antigravity', 'bedrock' or 'cursor'
             headers: Optional custom headers
             oauth_tokens: Google OAuth tokens (for antigravity)
             project_id: Google project ID (for antigravity)
@@ -277,8 +279,8 @@ class NodeManager:
                 request_headers["Authorization"] = f"Bearer {api_key}"
 
             # Use different discovery endpoint based on node type
-            if node_type == 'vllm':
-                discovery_url = f"{base_url.rstrip('/')}/v1/models"
+            if is_openai_compatible(node_type):
+                discovery_url = compose_upstream_url(base_url, "/v1/models", node_type)
             else:
                 discovery_url = f"{base_url.rstrip('/')}/api/tags"
 
@@ -312,7 +314,7 @@ class NodeManager:
                         if retry_response.status_code == 200:
                             data = retry_response.json()
                             result_models = []
-                            if node_type == 'vllm':
+                            if is_openai_compatible(node_type):
                                 models = data.get("data", [])
                                 for model in models:
                                     result_models.append({
@@ -343,8 +345,8 @@ class NodeManager:
             data = response.json()
             result_models = []
 
-            if node_type == 'vllm':
-                # vLLM returns {"object": "list", "data": [{"id": "model-name", ...}]}
+            if is_openai_compatible(node_type):
+                # OpenAI-compatible nodes return {"object": "list", "data": [{"id": "model-name", ...}]}
                 models = data.get("data", [])
                 for model in models:
                     result_models.append({

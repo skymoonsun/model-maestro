@@ -248,12 +248,12 @@ model_group_members
 ├── capability_tags (JSONB)
 └── created_at
 
-ollama_nodes
+nodes
 ├── id (PK)
 ├── name
 ├── base_url
 ├── api_key
-├── node_type (ollama | vllm)
+├── node_type (ollama | vllm | openai | antigravity | bedrock | cursor)
 ├── code (unique, nullable)
 ├── priority
 ├── weight

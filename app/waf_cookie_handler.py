@@ -12,6 +12,8 @@ import logging
 from typing import Dict, Any, Optional, Tuple
 import httpx
 
+from app.upstream_urls import compose_upstream_url, is_openai_compatible
+
 logger = logging.getLogger(__name__)
 
 WAF_RETRYABLE_STATUS_CODES = frozenset({302, 401, 403, 405, 407})
@@ -97,8 +99,8 @@ async def refresh_waf_cookie(
         root_url = f"{base_url.rstrip('/')}/"
         if health_check_url:
             api_url = health_check_url
-        elif node_type == "vllm":
-            api_url = f"{base_url.rstrip('/')}/v1/models"
+        elif is_openai_compatible(node_type):
+            api_url = compose_upstream_url(base_url, "/v1/models", node_type)
         else:
             api_url = f"{base_url.rstrip('/')}/api/tags"
 
