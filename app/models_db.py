@@ -200,6 +200,32 @@ class ModelPrice(Base):
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
 
+class SearchProvider(Base):
+    """A web search provider in the gateway's pool (app/services/search_service.py)."""
+    __tablename__ = "search_providers"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(255), unique=True, nullable=False)
+    kind = Column(String(30), nullable=False)  # app/search_providers.py: ollama | searxng | brave
+    base_url = Column(String(500), nullable=True)  # empty = the kind's default address
+    api_key_encrypted = Column(Text, nullable=True)  # app/crypto.py; never returned by the API
+    priority = Column(Integer, nullable=False, default=0, server_default="0")  # higher is asked first
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+    # Quotas. The counters belong to the day / month named next to them and
+    # start over when that changes.
+    daily_cap = Column(Integer, nullable=True)
+    monthly_cap = Column(Integer, nullable=True)
+    usage_day = Column(String(10), nullable=True)  # YYYY-MM-DD (UTC)
+    usage_day_count = Column(Integer, nullable=False, default=0, server_default="0")
+    usage_month = Column(String(7), nullable=True)  # YYYY-MM (UTC)
+    usage_month_count = Column(Integer, nullable=False, default=0, server_default="0")
+    health_status = Column(String(20), nullable=False, default="unknown", server_default="unknown")
+    last_error = Column(Text, nullable=True)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+
 class ModelPriceBinding(Base):
     """An admin's decision that a model on a node is charged at a given price."""
     __tablename__ = "model_price_bindings"

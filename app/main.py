@@ -49,6 +49,7 @@ from app.admin_credentials import router as admin_credentials_router
 from app.admin_costs import router as admin_costs_router
 from app.admin_live import router as admin_live_router
 from app.admin_cache import router as admin_cache_router
+from app.admin_search import router as admin_search_router
 from app.admin_groups import router as admin_groups_router
 from app.admin_system_prompts import router as admin_system_prompts_router
 from app.openclaw import router as openclaw_router
@@ -308,6 +309,7 @@ app.include_router(admin_credentials_router)
 app.include_router(admin_costs_router)
 app.include_router(admin_live_router)
 app.include_router(admin_cache_router)
+app.include_router(admin_search_router)
 app.include_router(admin_groups_router)
 app.include_router(admin_system_prompts_router)
 app.include_router(openclaw_router)
@@ -852,10 +854,28 @@ async def brave_search_mock(
     This behaves EXACTLY like Brave Search API (same URL, params, and response format)
     but runs Ollama's web search in the background.
     """
-    logger.info(f"User {username} requesting Brave Search mock with query: {q}")
+    # The query is the user's own business: its length is logged, not its text.
+    logger.info(f"User {username} requesting web search ({len(q)} chars, count={count})")
 
-    from app.services import config_manager
+    from app.services import config_manager, search_service
     await config_manager.ensure_loaded()
+
+    # A configured pool of providers (Admin > /admin/search) takes over. The
+    # single-address settings below remain for installations without one.
+    if await search_service.has_providers():
+        outcome = await search_service.search(q, count)
+        if outcome.provider is None:
+            raise HTTPException(status_code=503, detail=f"Web search is unavailable: {outcome.error}")
+        return {
+            "type": "search",
+            "query": {"original": q},
+            "web": {
+                "type": "search",
+                "results": [
+                    {"title": r.title, "url": r.url, "description": r.snippet} for r in outcome.results
+                ],
+            },
+        }
 
     web_search_url = config_manager.get("search.web_search_url", "https://ollama.com/api/web_search")
     web_search_api_key = config_manager.get("search.web_search_api_key", "")
