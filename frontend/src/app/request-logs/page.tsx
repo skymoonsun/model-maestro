@@ -181,12 +181,14 @@ export default function RequestLogsPage() {
                   <TableHead>Time</TableHead>
                   <TableHead>User</TableHead>
                   <TableHead>Model</TableHead>
+                  <TableHead>Node</TableHead>
                   <TableHead>Type</TableHead>
                   <TableHead>Source</TableHead>
                   <TableHead>URL Path</TableHead>
                   <TableHead className="text-right">Prompt</TableHead>
                   <TableHead className="text-right">Completion</TableHead>
                   <TableHead className="text-right">Total</TableHead>
+                  <TableHead className="text-right">Cost</TableHead>
                   <TableHead>Status</TableHead>
                   <TableHead className="text-right">Duration</TableHead>
                 </TableRow>
@@ -198,20 +200,38 @@ export default function RequestLogsPage() {
                       {log.created_at ? new Date(log.created_at).toLocaleString('en-US') : '-'}
                     </TableCell>
                     <TableCell className="font-mono text-xs">{log.username || '-'}</TableCell>
-                    <TableCell className="font-mono text-xs">{log.model_name}</TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {log.model_name}
+                      {log.model_group && <span className="block text-muted-foreground">via {log.model_group}</span>}
+                    </TableCell>
+                    <TableCell className="text-xs">{log.node_name || '-'}</TableCell>
                     <TableCell className="text-xs">{log.request_type}</TableCell>
                     <TableCell className="text-xs">{log.source || '-'}</TableCell>
                     <TableCell className="text-xs font-mono" title={log.url_path || undefined}>{log.url_path || '-'}</TableCell>
                     <TableCell className="text-right text-xs">{formatNumber(log.prompt_tokens ?? 0)}</TableCell>
                     <TableCell className="text-right text-xs">{formatNumber(log.completion_tokens ?? 0)}</TableCell>
                     <TableCell className="text-right text-xs font-medium">{formatNumber(log.total_tokens ?? 0)}</TableCell>
-                    <TableCell><StatusBadge statusCode={log.status_code} /></TableCell>
+                    <TableCell className="text-right text-xs whitespace-nowrap">
+                      {log.cache_status === 'hit' ? (
+                        <span title="Answered from the response cache">cached</span>
+                      ) : log.cost_usd != null ? (
+                        '$' + log.cost_usd.toFixed(4)
+                      ) : (
+                        <span className="text-muted-foreground" title="This model has no price">—</span>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      <StatusBadge statusCode={log.status_code} />
+                      {log.trace_url && (
+                        <a className="ml-2 text-xs underline" href={log.trace_url} target="_blank" rel="noreferrer noopener">trace</a>
+                      )}
+                    </TableCell>
                     <TableCell className="text-right text-xs">{formatDuration(log.duration_ms)}</TableCell>
                   </TableRow>
                 ))}
                 {(!data || data.logs.length === 0) && (
                   <TableRow>
-                    <TableCell colSpan={11} className="text-center text-muted-foreground py-12">
+                    <TableCell colSpan={13} className="text-center text-muted-foreground py-12">
                       No request logs found
                     </TableCell>
                   </TableRow>

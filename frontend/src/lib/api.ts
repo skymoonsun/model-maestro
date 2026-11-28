@@ -12,7 +12,53 @@ function getAdminToken(): string {
 }
 
 export function clearAdminToken(): void {
-  if (typeof window !== 'undefined') sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  if (typeof window === 'undefined') return;
+  sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  sessionStorage.removeItem(ROLE_STORAGE_KEY);
+  sessionStorage.removeItem(USERNAME_STORAGE_KEY);
+}
+
+// Who is signed in. The token is a sign-in session (or the static admin
+// token); the role decides which pages the shell shows. The backend enforces
+// access either way — this is only what the UI offers.
+const ROLE_STORAGE_KEY = 'session_role';
+const USERNAME_STORAGE_KEY = 'session_username';
+export type SessionRole = 'admin' | 'user';
+
+export function setSession(session: { token: string; role: SessionRole; username?: string }): void {
+  if (typeof window === 'undefined') return;
+  sessionStorage.setItem(TOKEN_STORAGE_KEY, session.token);
+  sessionStorage.setItem(ROLE_STORAGE_KEY, session.role);
+  sessionStorage.setItem(USERNAME_STORAGE_KEY, session.username || '');
+}
+
+export function getSessionRole(): SessionRole {
+  if (typeof window === 'undefined') return 'admin';
+  return sessionStorage.getItem(ROLE_STORAGE_KEY) === 'user' ? 'user' : 'admin';
+}
+
+export function getSessionUsername(): string {
+  if (typeof window === 'undefined') return '';
+  return sessionStorage.getItem(USERNAME_STORAGE_KEY) || '';
+}
+
+/** The message of a failed request: the backend's `detail`, however it is shaped. */
+export function apiErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  try {
+    const parsed = JSON.parse(raw);
+    const detail = parsed?.detail ?? parsed;
+    if (typeof detail === 'string') return detail;
+    if (Array.isArray(detail)) return detail.map((d) => d?.msg || JSON.stringify(d)).join('; ');
+    if (detail && typeof detail === 'object') {
+      return Object.entries(detail)
+        .map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join('; ') : String(value)}`)
+        .join(' | ');
+    }
+  } catch {
+    // not JSON: the text is the message
+  }
+  return raw;
 }
 
 async function handleUnauthorized() {
@@ -624,6 +670,8 @@ export interface User {
   token: string;
   created_at: string;
   is_active: boolean;
+  role?: SessionRole;
+  has_password?: boolean;
   has_all_models?: boolean;
   models?: string[];
 }
@@ -720,6 +768,16 @@ export interface RequestLogItem {
   status_code: number | null;
   duration_ms: number | null;
   error_message: string | null;
+  model_group?: string | null;  // the group the request was addressed to
+  node_id?: number | null;
+  node_name?: string | null;  // the node that served it
+  cached_tokens?: number | null;
+  cost_usd?: number | null;  // null = the model has no price
+  billing_mode?: string | null;
+  cache_status?: string | null;  // "hit" = answered from the response cache
+  cost_saved_usd?: number | null;
+  trace_id?: string | null;
+  trace_url?: string | null;
   created_at: string | null;
 }
 
@@ -1110,3 +1168,353 @@ export type ModelGroupMemberCreate = {
   /** @deprecated use preferred_node_ids */
   preferred_node_id?: number | null;
 };
+
+// ==================== Sign-in and the user's own pages ====================
+export interface MeProfile {
+  username: string;
+  role: SessionRole;
+  created_at: string | null;
+  has_password: boolean;
+  token: string | null;
+  limits: { request_limit: number | null; token_limit: number | null };
+  access: { has_all_models: boolean; model_count: number };
+}
+
+export interface UsageNumbers {
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cached_tokens: number;
+  cost_usd: number;
+  unpriced_requests: number;
+}
+
+export interface MeUsage {
+  days: number;
+  totals: UsageNumbers;
+  by_model: (UsageNumbers & { model: string })[];
+  daily: (UsageNumbers & { date: string })[];
+}
+
+export const meApi = {
+  profile: () => adminFetch<MeProfile>('/me'),
+  models: () => adminFetch<{ has_all_models: boolean; models: string[] }>('/me/models'),
+  usage: (days = 30) => adminFetch<MeUsage>(`/me/usage?days=${days}`),
+  refreshApiKey: () => adminFetch<{ token: string }>('/me/token/refresh', { method: 'POST' }),
+  changePassword: (current_password: string | null, new_password: string) =>
+    adminFetch<{ token: string; has_password: boolean }>('/me/password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password, new_password }),
+    }),
+};
+
+export const accountsApi = {
+  setPassword: (username: string, password: string) =>
+    adminFetch<void>(`/admin/users/${encodeURIComponent(username)}/password`, {
+      method: 'PUT',
+      body: JSON.stringify({ password }),
+    }),
+  update: (username: string, data: { role?: SessionRole; is_active?: boolean }) =>
+    adminFetch<User & { role: SessionRole; has_password: boolean }>(
+      `/admin/users/${encodeURIComponent(username)}`,
+      { method: 'PATCH', body: JSON.stringify(data) },
+    ),
+};
+
+// ==================== Credentials ====================
+export interface CredentialField { name: string; label: string; type: string; required: boolean }
+export interface AIServiceInfo {
+  key: string;
+  label: string;
+  node_type: string;
+  default_base_url: string | null;
+  category: string;
+  popular: boolean;
+  credential_fields: CredentialField[];
+}
+export interface Credential {
+  id: number;
+  name: string;
+  slug: string;
+  description: string | null;
+  service_key: string;
+  has_secret_fields: Record<string, boolean>;
+  readable: boolean;
+  is_active: boolean;
+  node_count: number;
+  updated_at: string | null;
+  node_health?: { node_id: number; node_name: string; health_status: string; error: string | null }[] | null;
+}
+
+export const credentialsApi = {
+  services: () => adminFetch<AIServiceInfo[] | { services: AIServiceInfo[] }>('/admin/credentials/services')
+    .then((data) => (Array.isArray(data) ? data : data.services)),
+  list: () => adminFetch<Credential[]>('/admin/credentials'),
+  create: (data: { name: string; slug: string; description?: string; service_key: string; secret: Record<string, string> }) =>
+    adminFetch<Credential>('/admin/credentials', { method: 'POST', body: JSON.stringify(data) }),
+  update: (id: number, data: { name?: string; description?: string; is_active?: boolean; secret?: Record<string, string> }) =>
+    adminFetch<Credential>(`/admin/credentials/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  delete: (id: number) => adminFetch<unknown>(`/admin/credentials/${id}`, { method: 'DELETE' }),
+};
+
+// ==================== Costs ====================
+export interface ModelPrice {
+  id: number;
+  provider_key: string;
+  model_key: string;
+  display_name: string | null;
+  input_per_1m: number | null;
+  output_per_1m: number | null;
+  cache_read_per_1m: number | null;
+  cache_write_per_1m: number | null;
+  billing_mode: string;
+  source: string;
+  updated_at: string | null;
+}
+export interface PriceInput {
+  provider_key: string;
+  model_key: string;
+  display_name?: string | null;
+  input_per_1m?: number | null;
+  output_per_1m?: number | null;
+  cache_read_per_1m?: number | null;
+  billing_mode?: string;
+}
+export interface PriceBinding {
+  node_id: number;
+  node_name: string | null;
+  model_name: string;
+  price_id: number;
+  price: ModelPrice | null;
+}
+export interface CostSummary extends UsageNumbers {
+  by_billing_mode: Record<string, { requests: number; total_tokens: number; cost_usd: number }>;
+}
+export type CostRow = UsageNumbers & {
+  model?: string;
+  group?: string | null;
+  node_id?: number | null;
+  node_name?: string | null;
+  username?: string | null;
+};
+export interface CostFilters { days?: number; user?: string; model?: string; group?: string; node_id?: number }
+
+function costQuery(filters: CostFilters = {}): string {
+  const query = new URLSearchParams();
+  Object.entries(filters).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== '') query.set(key, String(value));
+  });
+  const text = query.toString();
+  return text ? `?${text}` : '';
+}
+
+export const costsApi = {
+  summary: (f?: CostFilters) => adminFetch<CostSummary>(`/admin/costs/summary${costQuery(f)}`),
+  by: (dimension: 'model' | 'group' | 'node' | 'user', f?: CostFilters) =>
+    adminFetch<CostRow[]>(`/admin/costs/by-${dimension}${costQuery(f)}`),
+  daily: (f?: CostFilters) => adminFetch<(UsageNumbers & { date: string })[]>(`/admin/costs/daily${costQuery(f)}`),
+  unpriced: (f?: CostFilters) =>
+    adminFetch<{ model: string; node_id: number | null; node_name: string | null; requests: number; total_tokens: number }[]>(
+      `/admin/costs/unpriced${costQuery(f)}`),
+  cache: (f?: CostFilters) =>
+    adminFetch<{ requests: number; hits: number; hit_rate: number; cost_saved_usd: number }>(
+      `/admin/costs/cache${costQuery(f)}`),
+  prices: (params: { search?: string; limit?: number; offset?: number } = {}) => {
+    const query = new URLSearchParams();
+    if (params.search) query.set('search', params.search);
+    query.set('limit', String(params.limit ?? 50));
+    query.set('offset', String(params.offset ?? 0));
+    return adminFetch<{ total: number; items: ModelPrice[] }>(`/admin/costs/prices?${query}`);
+  },
+  savePrice: (data: PriceInput) =>
+    adminFetch<ModelPrice>('/admin/costs/prices', { method: 'POST', body: JSON.stringify(data) }),
+  deletePrice: (id: number) => adminFetch<void>(`/admin/costs/prices/${id}`, { method: 'DELETE' }),
+  syncCatalog: () => adminFetch<Record<string, number>>('/admin/costs/prices/sync', { method: 'POST' }),
+  bindings: () => adminFetch<PriceBinding[]>('/admin/costs/bindings'),
+  setBinding: (node_id: number, model_name: string, price_id: number | null) =>
+    adminFetch<PriceBinding | null>('/admin/costs/bindings', {
+      method: 'PUT',
+      body: JSON.stringify({ node_id, model_name, price_id }),
+    }),
+  reprice: (days = 30, after_id = 0) =>
+    adminFetch<{ examined: number; updated: number; remaining: number; next_after_id: number }>(
+      '/admin/costs/reprice', { method: 'POST', body: JSON.stringify({ days, after_id }) }),
+};
+
+// ==================== Response cache ====================
+export const responseCacheApi = {
+  status: () =>
+    adminFetch<{ enabled: boolean; ttl_sec: number; allow_nonzero_temperature: boolean; ungrouped_enabled: boolean; entries: number }>(
+      '/admin/cache'),
+  purge: () => adminFetch<{ deleted: number }>('/admin/cache', { method: 'DELETE' }),
+};
+
+// ==================== Live view ====================
+export interface LiveEvent {
+  type?: 'start' | 'update' | 'end';
+  rid: string;
+  username: string | null;
+  model: string | null;
+  group: string | null;
+  source: string | null;
+  url_path: string | null;
+  ts: number;
+  status_code?: number | null;
+  duration_ms?: number;
+  total_tokens?: number;
+}
+
+export const liveApi = {
+  inflight: () => adminFetch<{ inflight: LiveEvent[] }>('/admin/live/inflight'),
+  /** Follow the live feed. Returns a function that stops it. */
+  follow: (handlers: { onSnapshot: (inflight: LiveEvent[]) => void; onEvent: (event: LiveEvent) => void; onError?: (error: unknown) => void }) => {
+    const controller = new AbortController();
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/admin/live/stream`, {
+          headers: { Authorization: `Bearer ${getAdminToken()}`, Accept: 'text/event-stream' },
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) throw new ApiError(await res.text(), res.status);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let cut = buffer.indexOf('\n\n');
+          while (cut !== -1) {
+            const frame = buffer.slice(0, cut);
+            buffer = buffer.slice(cut + 2);
+            cut = buffer.indexOf('\n\n');
+            let name = '';
+            let data = '';
+            frame.split('\n').forEach((line) => {
+              if (line.startsWith('event:')) name = line.slice(6).trim();
+              else if (line.startsWith('data:')) data += line.slice(5).trim();
+            });
+            if (!data) continue; // a keep-alive comment
+            try {
+              const parsed = JSON.parse(data);
+              if (name === 'snapshot') handlers.onSnapshot(parsed.inflight || []);
+              else handlers.onEvent(parsed);
+            } catch {
+              // a frame that is not JSON is skipped
+            }
+          }
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) handlers.onError?.(error);
+      }
+    })();
+    return () => controller.abort();
+  },
+};
+
+// ==================== Web search providers ====================
+export interface SearchProvider {
+  id: number;
+  name: string;
+  kind: string;
+  base_url: string | null;
+  default_base_url: string | null;
+  has_key: boolean;
+  priority: number;
+  is_active: boolean;
+  daily_cap: number | null;
+  monthly_cap: number | null;
+  usage_day_count: number;
+  usage_month_count: number;
+  health_status: string;
+  last_error: string | null;
+  last_used_at: string | null;
+}
+export interface SearchProviderInput {
+  name?: string;
+  kind?: string;
+  base_url?: string | null;
+  api_key?: string;
+  priority?: number;
+  is_active?: boolean;
+  daily_cap?: number | null;
+  monthly_cap?: number | null;
+}
+
+export const searchProvidersApi = {
+  list: () => adminFetch<{ providers: SearchProvider[]; kinds: string[] }>('/admin/search/providers'),
+  create: (data: SearchProviderInput) =>
+    adminFetch<SearchProvider>('/admin/search/providers', { method: 'POST', body: JSON.stringify(data) }),
+  update: (id: number, data: SearchProviderInput) =>
+    adminFetch<SearchProvider>(`/admin/search/providers/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+  delete: (id: number) => adminFetch<void>(`/admin/search/providers/${id}`, { method: 'DELETE' }),
+  reorder: (ids: number[]) =>
+    adminFetch<{ providers: SearchProvider[] }>('/admin/search/providers/reorder', {
+      method: 'PUT',
+      body: JSON.stringify({ ids }),
+    }),
+  test: (query: string) =>
+    adminFetch<{ provider: string | null; error: string | null; tried: { provider: string; error: string }[]; results: { title: string; url: string; snippet: string }[] }>(
+      '/admin/search/test', { method: 'POST', body: JSON.stringify({ query }) }),
+};
+
+// ==================== Group routing (flow / auto / content) ====================
+export interface GroupRoutingSettings {
+  strategy: string;
+  flow_config: Record<string, unknown> | null;
+  auto_rules: Record<string, unknown>[] | null;
+  auto_max_input_tokens: number | null;
+  auto_daily_request_cap: number | null;
+  content_categories: { name: string; description: string }[] | null;
+  router_model: string | null;
+  cache_enabled: boolean;
+  cache_scope: 'isolated' | 'global';
+}
+export interface RoutingTrace {
+  id: number;
+  strategy: string;
+  username: string | null;
+  status_code: number | null;
+  outcome: string;
+  selected_model: string | null;
+  attempts: number;
+  duration_ms: number | null;
+  path: Record<string, unknown>[];
+  created_at: string | null;
+}
+
+export const groupRoutingApi = {
+  get: (name: string) =>
+    adminFetch<GroupRoutingSettings & { members: { id: number; model_display_name: string }[] }>(
+      `/admin/model-groups/${encodeURIComponent(name)}`),
+  update: (name: string, data: Partial<GroupRoutingSettings>) =>
+    adminFetch<GroupRoutingSettings>(`/admin/model-groups/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  simulate: (name: string, prompt: string, username?: string) =>
+    adminFetch<{ resolved_model: string | null; steps: Record<string, unknown>[]; context: Record<string, unknown> | null }>(
+      `/admin/model-groups/${encodeURIComponent(name)}/simulate`,
+      { method: 'POST', body: JSON.stringify({ prompt, username: username || null }) },
+    ),
+  traces: (name: string, limit = 50) =>
+    adminFetch<RoutingTrace[]>(`/admin/model-groups/${encodeURIComponent(name)}/routing-traces?limit=${limit}`),
+};
+
+// ==================== System prompt conditions and versions ====================
+export interface SystemPromptVersion {
+  version: number;
+  prompt: string;
+  change_note?: string | null;
+  created_at: string | null;
+}
+
+export const systemPromptVersionsApi = {
+  list: (id: number) => adminFetch<SystemPromptVersion[]>(`/admin/system-prompts/${id}/versions`),
+  restore: (id: number, version: number) =>
+    adminFetch<unknown>(`/admin/system-prompts/${id}/versions/${version}/restore`, { method: 'POST' }),
+  setConditions: (id: number, conditions: unknown | null) =>
+    adminFetch<unknown>(`/admin/system-prompts/${id}`, { method: 'PATCH', body: JSON.stringify({ conditions }) }),
+};
+

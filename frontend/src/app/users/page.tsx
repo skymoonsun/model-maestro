@@ -1,7 +1,7 @@
 'use client';
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { usersApi, type User } from '@/lib/api';
+import { usersApi, type User, accountsApi, apiErrorMessage } from '@/lib/api';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -15,7 +15,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { toast } from 'sonner';
 import { useState } from 'react';
-import { Plus, Copy, Trash2, RefreshCw, Search, UserPlus, Pencil } from 'lucide-react';
+import { Plus, Copy, Trash2, RefreshCw, Search, UserPlus, Pencil, KeyRound, ShieldCheck, ShieldOff } from 'lucide-react';
 import Link from 'next/link';
 
 function CreateUserDialog() {
@@ -96,6 +96,32 @@ export default function UsersPage() {
         onError: (err) => toast.error(err.message),
     });
 
+    // Sign-in accounts: who may enter this panel, and with which password.
+    const roleMutation = useMutation({
+        mutationFn: (user: { username: string; role?: string }) =>
+            accountsApi.update(user.username, { role: user.role === 'admin' ? 'user' : 'admin' }),
+        onSuccess: (data) => {
+            queryClient.invalidateQueries({ queryKey: ['users'] });
+            toast.success(`"${data.username}" is now ${data.role === 'admin' ? 'an admin' : 'a user'}`);
+        },
+        onError: (err) => toast.error(apiErrorMessage(err)),
+    });
+
+    const passwordMutation = useMutation({
+        mutationFn: (input: { username: string; password: string }) =>
+            accountsApi.setPassword(input.username, input.password),
+        onSuccess: (_, input) => {
+            queryClient.invalidateQueries({ queryKey: ['users'] });
+            toast.success(`Password set for "${input.username}"`);
+        },
+        onError: (err) => toast.error(apiErrorMessage(err)),
+    });
+
+    const askPassword = (username: string) => {
+        const password = window.prompt(`New sign-in password for "${username}" (at least 8 characters).\nTheir open sessions end.`);
+        if (password) passwordMutation.mutate({ username, password });
+    };
+
     const filtered = users?.filter((u) =>
         u.username.toLowerCase().includes(search.toLowerCase())
     ) || [];
@@ -148,6 +174,8 @@ export default function UsersPage() {
                                         <Badge variant={user.is_active ? 'default' : 'secondary'}>
                                             {user.is_active ? 'Active' : 'Inactive'}
                                         </Badge>
+                                        {user.role === 'admin' && <Badge variant="outline" className="ml-1">admin</Badge>}
+                                        {user.has_password && <Badge variant="outline" className="ml-1">password</Badge>}
                                     </TableCell>
                                     <TableCell>
                                         {user.has_all_models ? (
@@ -174,6 +202,24 @@ export default function UsersPage() {
                                     </TableCell>
                                     <TableCell className="text-right">
                                         <div className="flex items-center justify-end gap-1">
+                                            <Button
+                                                variant="ghost" size="icon" className="h-8 w-8"
+                                                title={user.role === 'admin' ? 'Remove admin rights' : 'Make admin'}
+                                                onClick={() => {
+                                                    const question = user.role === 'admin'
+                                                        ? `Remove admin rights from "${user.username}"?`
+                                                        : `Make "${user.username}" an admin? They will be able to change everything in this panel.`;
+                                                    if (window.confirm(question)) roleMutation.mutate(user);
+                                                }}
+                                            >
+                                                {user.role === 'admin' ? <ShieldOff className="h-4 w-4" /> : <ShieldCheck className="h-4 w-4" />}
+                                            </Button>
+                                            <Button
+                                                variant="ghost" size="icon" className="h-8 w-8"
+                                                title="Set sign-in password" onClick={() => askPassword(user.username)}
+                                            >
+                                                <KeyRound className="h-4 w-4" />
+                                            </Button>
                                             <Link href={`/users/${user.username}`}>
                                                 <Button
                                                     variant="ghost" size="icon" className="h-8 w-8"

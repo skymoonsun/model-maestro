@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useSyncExternalStore } from 'react';
 import {
     LayoutDashboard,
     Users,
@@ -20,8 +20,15 @@ import {
     Cog,
     BookOpen,
     ScrollText,
+    KeyRound,
+    Coins,
+    Activity,
+    Search,
+    Route,
+    UserCircle,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { getSessionRole } from '@/lib/api';
 import { ScrollArea } from '@/components/ui/scroll-area';
 
 interface NavChild {
@@ -37,7 +44,7 @@ interface NavItem {
     children?: NavChild[];
 }
 
-const navigation: NavItem[] = [
+const adminNavigation: NavItem[] = [
     { label: 'Dashboard', href: '/', icon: LayoutDashboard },
     { label: 'Users', href: '/users', icon: Users },
     {
@@ -46,6 +53,7 @@ const navigation: NavItem[] = [
         icon: Server,
         children: [
             { label: 'All Nodes', href: '/nodes', icon: Network },
+            { label: 'Credentials', href: '/credentials', icon: KeyRound },
         ],
     },
     {
@@ -56,6 +64,7 @@ const navigation: NavItem[] = [
             { label: 'Models', href: '/models', icon: Layers },
             { label: 'Mappings', href: '/models/mappings', icon: Layers },
             { label: 'Groups', href: '/models/groups', icon: Group },
+            { label: 'Group Routing', href: '/models/routing', icon: Route },
             { label: 'Config', href: '/models/config', icon: Settings },
         ],
     },
@@ -66,15 +75,31 @@ const navigation: NavItem[] = [
         icon: LayoutDashboard,
     },
     { label: 'Tool Sets', href: '/tool-sets', icon: Wrench },
+    { label: 'Live', href: '/live', icon: Activity },
+    { label: 'Costs', href: '/costs', icon: Coins },
     { label: 'Request Logs', href: '/request-logs', icon: FileText },
     { label: 'Audit Logs', href: '/audit-logs', icon: ClipboardList },
     { label: 'Guide', href: '/guide', icon: BookOpen },
+    { label: 'Web Search', href: '/search-providers', icon: Search },
     { label: 'Settings', href: '/settings', icon: Cog },
+    { label: 'My Account', href: '/me', icon: UserCircle },
 ];
+
+// A user account sees only its own pages.
+const userNavigation: NavItem[] = [
+    { label: 'My Account', href: '/me', icon: UserCircle },
+];
+
+const subscribeToNothing = () => () => {};
+const serverRole = () => 'admin' as const;
 
 export function Sidebar() {
     const pathname = usePathname();
     const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
+    // The role lives in sessionStorage, which the server render does not have:
+    // the server (and the first paint) show the admin menu, the browser its own.
+    const role = useSyncExternalStore(subscribeToNothing, getSessionRole, serverRole);
+    const navigation = role === 'user' ? userNavigation : adminNavigation;
 
     useEffect(() => {
         setOpenGroups((prev) => {

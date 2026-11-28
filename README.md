@@ -378,18 +378,28 @@ The Next.js dashboard (`http://localhost:3000`) provides a visual interface for 
 | Page | What you can do |
 |---|---|
 | **Dashboard** | Node health, model counts, user statistics |
-| **Users** | Create users, manage tokens, assign models/nodes/node-models, set limits, activate/deactivate |
+| **Users** | Create users, manage tokens, assign models/nodes/node-models, set limits, activate/deactivate, make a user an admin, set a sign-in password |
 | **Nodes** | Add/edit Ollama, vLLM, Cursor, Antigravity and Bedrock nodes, set codes, view health, trigger discovery, drag-and-drop priority |
 | **AI Models > Models** | Tabbed view for Ollama, vLLM, **Cursor**, Antigravity and Bedrock models with sync buttons, capabilities and context length |
 | **AI Models > Mappings** | Display↔Real name mappings with provider badge (Ollama/vLLM/Antigravity), node-scoped overrides, context length, capabilities, sync caps |
 | **AI Models > Groups** | Create groups, add members, set strategy, reorder fallbacks |
+| **AI Models > Group Routing** | Per group: strategy (incl. `auto` and `flow`), the flow / rules / categories as JSON, the response-cache switches, a "where would this request go?" simulation and the recent routing decisions |
 | **AI Models > Config** | Per-model tool restrictions and settings |
+| **Nodes > Credentials** | The credential vault: provider secrets stored once (write-only), which nodes use them |
+| **Live** | Requests in flight and a feed of them finishing, as they happen |
+| **Costs** | Cost, requests and tokens by model / group / node / user, models without a price, the price table (set, delete, read the public catalog, price past requests), response-cache savings and purge |
+| **Web Search** | The search provider pool: order, quotas, health, a test search |
+| **My Account** | Your own account: API key (show, copy, replace), password, usage, models. The only page a `user` account sees |
 | **Tool Sets** | Create tool groups and assign to models |
-| **Request Logs** | Filterable request history with source identification (Cursor, Claude, OpenClaw, Grafana, etc.) |
+| **Request Logs** | Filterable request history with source identification (Cursor, Claude, OpenClaw, Grafana, etc.), the group a request was addressed to, the node that served it, its cost, cache hits and a trace link |
 | **Settings** | System-wide configuration, tunnel setup |
 | **Audit Logs** | Filterable history of all admin actions |
 
-**Signing in:** with the admin account created at first start from `ADMIN_USERNAME` / `ADMIN_PASSWORD`, or with `ADMIN_TOKEN`. There is no default password — see [Accounts and sign-in](#accounts-and-sign-in).
+**Signing in:** with the admin account created at first start from `ADMIN_USERNAME` / `ADMIN_PASSWORD`, or — "Use a token instead" — with `ADMIN_TOKEN`. A user signs in the same way with a password or their API key and lands on **My Account**. There is no default password — see [Accounts and sign-in](#accounts-and-sign-in).
+
+Not in the panel yet (API only): a graphical flow editor, system-prompt conditions and version history, attaching a credential to a node, model metadata overrides.
+
+> The panel's backend address (`BACKEND_URL`) is read when the frontend is **built**: `next build` bakes it into the `/api/proxy` rewrite. Build with the address the server will use.
 
 ---
 
