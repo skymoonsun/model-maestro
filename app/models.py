@@ -1,6 +1,6 @@
 """Pydantic models for the application"""
 
-from typing import Optional, Any, Dict, List
+from typing import Optional, Any, Dict, List, Literal
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -282,6 +282,7 @@ class SystemConfigResponse(BaseModel):
     search: Dict[str, Any] = {}
     tunnel: Dict[str, Any] = {}
     claude: Dict[str, Any] = {}
+    cache: Dict[str, Any] = {}
     ollama_unsupported_params: List[str] = []
 
 class UpdateSystemConfigRequest(BaseModel):
@@ -292,6 +293,7 @@ class UpdateSystemConfigRequest(BaseModel):
     tunnel: Optional[Dict[str, Any]] = None
     search: Optional[Dict[str, Any]] = None
     claude: Optional[Dict[str, Any]] = None
+    cache: Optional[Dict[str, Any]] = None
     ollama_unsupported_params: Optional[List[str]] = None
 
 # --- Model Config ---
@@ -403,6 +405,8 @@ class RequestLogItem(BaseModel):
     cached_tokens: Optional[int] = None
     cost_usd: Optional[float] = None  # null = the model has no price
     billing_mode: Optional[str] = None  # usage | flat | local
+    cache_status: Optional[str] = None  # "hit" = answered from the response cache
+    cost_saved_usd: Optional[float] = None
     created_at: Optional[str] = None
 
 class RequestLogResponse(BaseModel):
@@ -1003,6 +1007,10 @@ class ModelGroupUpdateRequest(BaseModel):
     # rule again: left out = unchanged, explicit null = removed.
     content_categories: Optional[List[Dict[str, Any]]] = None
     router_model: Optional[str] = Field(default=None, max_length=255)
+    # Response cache (app/response_cache.py): whether requests to this group
+    # are cached, and whether users share answers ("global") or not ("isolated").
+    cache_enabled: Optional[bool] = None
+    cache_scope: Optional[Literal["isolated", "global"]] = None
 
 
 class ModelGroupMemberResponse(BaseModel):
@@ -1055,6 +1063,8 @@ class ModelGroupDetailResponse(BaseModel):
     auto_daily_request_cap: Optional[int] = None
     content_categories: Optional[List[Dict[str, Any]]] = None
     router_model: Optional[str] = None
+    cache_enabled: bool = False
+    cache_scope: str = "isolated"
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     members: List[ModelGroupMemberResponse] = []

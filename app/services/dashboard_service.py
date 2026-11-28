@@ -458,6 +458,8 @@ class DashboardService:
                     "cached_tokens": log.cached_tokens,
                     "cost_usd": float(log.cost_usd) if log.cost_usd is not None else None,
                     "billing_mode": log.billing_mode,
+                    "cache_status": log.cache_status,
+                    "cost_saved_usd": float(log.cost_saved_usd) if log.cost_saved_usd is not None else None,
                     "created_at": log.created_at.isoformat() if log.created_at else None
                 })
 

@@ -163,6 +163,10 @@ class UserActivityLog(Base):
     price_input_per_1m = Column(Numeric(14, 6), nullable=True)
     price_output_per_1m = Column(Numeric(14, 6), nullable=True)
     billing_mode = Column(String(16), nullable=True)  # usage | flat | local
+    # Response cache (app/response_cache.py): "hit" when the answer came from
+    # the cache, with what asking a model again would have cost.
+    cache_status = Column(String(16), nullable=True, index=True)
+    cost_saved_usd = Column(Numeric(16, 8), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     
     # Relationships
@@ -546,6 +550,11 @@ class ModelGroup(Base):
     # [{"name", "description"}], and the model that names one.
     content_categories = Column(JSONB, nullable=True)
     router_model = Column(String(255), nullable=True)
+    # Response cache (app/response_cache.py). The master switch is a system
+    # setting; a group takes part only when this is true. "isolated" keeps
+    # every user's answers to themselves, "global" shares them.
+    cache_enabled = Column(Boolean, nullable=True)
+    cache_scope = Column(String(16), nullable=False, default="isolated", server_default="isolated")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 

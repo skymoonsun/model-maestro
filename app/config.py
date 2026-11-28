@@ -1016,6 +1016,15 @@ class ModelGroupManager:
             "daily_request_cap": positive(getattr(group, "auto_daily_request_cap", None)),
         }
 
+    def get_cache_settings(self, group_name: Optional[str]) -> Tuple[bool, str]:
+        """``(cached?, scope)`` of a group for the response cache; ``(False, "isolated")`` when unknown."""
+        entry = self._groups.get(group_name) if group_name else None
+        if not entry:
+            return False, "isolated"
+        group = entry["group"]
+        scope = getattr(group, "cache_scope", None)
+        return getattr(group, "cache_enabled", None) is True, scope if scope == "global" else "isolated"
+
     def routing_settings(self, group_name: Optional[str]) -> Optional[Dict[str, Any]]:
         """The categories and classifier model of a group, or None when there is no such group.
 

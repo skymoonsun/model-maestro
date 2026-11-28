@@ -23,7 +23,7 @@ import httpx
 import json
 
 from app.auth import get_current_user, check_model_access
-from app.proxy import ollama_proxy
+from app.proxy import ollama_proxy, with_cache_headers
 from app.config import (
     get_settings, model_mapper, model_group_manager, filter_tools_for_model, get_context_length_for_model,
 )
@@ -48,6 +48,7 @@ from app.admin_nodes import router as admin_nodes_router
 from app.admin_credentials import router as admin_credentials_router
 from app.admin_costs import router as admin_costs_router
 from app.admin_live import router as admin_live_router
+from app.admin_cache import router as admin_cache_router
 from app.admin_groups import router as admin_groups_router
 from app.admin_system_prompts import router as admin_system_prompts_router
 from app.openclaw import router as openclaw_router
@@ -306,6 +307,7 @@ app.include_router(admin_nodes_router)
 app.include_router(admin_credentials_router)
 app.include_router(admin_costs_router)
 app.include_router(admin_live_router)
+app.include_router(admin_cache_router)
 app.include_router(admin_groups_router)
 app.include_router(admin_system_prompts_router)
 app.include_router(openclaw_router)
@@ -644,7 +646,7 @@ async def chat(
             detail="User has exceeded their request or token limit"
         )
     
-    return await ollama_proxy.proxy_request(
+    return with_cache_headers(await ollama_proxy.proxy_request(
         method="POST",
         endpoint="/api/chat",
         data=request.model_dump(exclude_none=True),
@@ -653,7 +655,7 @@ async def chat(
         source="Ollama Native",
         url_path="/api/chat",
         condition_headers=_condition_headers(http_request),
-    )
+    ))
 
 
 @app.post("/api/embeddings", tags=["Ollama Native API"])
@@ -1179,7 +1181,7 @@ async def openai_chat_completions(
     skip_headers = {'host', 'content-length', 'transfer-encoding', 'connection', 'accept-encoding', 'cookie', 'accept', 'content-type'}
     client_headers = {k: v for k, v in request.headers.items() if k.lower() not in skip_headers}
 
-    return await ollama_proxy.proxy_request(
+    return with_cache_headers(await ollama_proxy.proxy_request(
         method="POST",
         endpoint="/v1/chat/completions",
         data=data,
@@ -1188,7 +1190,7 @@ async def openai_chat_completions(
         client_headers=client_headers,
         source="OpenAI-Compatible",
         url_path="/v1/chat/completions"
-    )
+    ))
 
 
 # =============================================================================

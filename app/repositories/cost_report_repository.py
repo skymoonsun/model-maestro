@@ -156,6 +156,23 @@ class CostReportRepository:
             for row in rows
         ]
 
+    async def cache(self, window: CostWindow) -> Dict[str, Any]:
+        """How much of the window was answered from the response cache, and what that saved."""
+        hit = Log.cache_status == "hit"
+        row = (await self.session.execute(
+            select(
+                func.count(Log.id).label("requests"),
+                func.coalesce(func.sum(case((hit, 1), else_=0)), 0).label("hits"),
+                func.coalesce(func.sum(Log.cost_saved_usd), 0).label("cost_saved_usd"),
+            ).where(*self.conditions(window))
+        )).one()
+        requests, hits = int(row.requests or 0), int(row.hits or 0)
+        return {
+            "requests": requests, "hits": hits,
+            "hit_rate": (hits / requests) if requests else 0.0,
+            "cost_saved_usd": float(row.cost_saved_usd or 0),
+        }
+
     async def rows_without_cost(self, window: CostWindow, after_id: int, limit: int) -> List[UserActivityLog]:
         """Rows of the window that have no cost yet, oldest first, after a given row id."""
         return list((await self.session.execute(

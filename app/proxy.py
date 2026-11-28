@@ -34,14 +34,14 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from fastapi import HTTPException, Depends
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import get_settings, model_mapper, model_group_manager, get_context_length_for_model
 from app.user_manager import user_manager
 from app.auth import get_current_user
 from app.google_proxy import proxy_antigravity_request
 from app.services import attempt_trail, live_events
-from app import auto_model, flow_routing, internal_calls, request_facts, routing_trace
+from app import auto_model, flow_routing, internal_calls, request_facts, response_cache, routing_trace
 from app.node_credentials import CredentialUnavailable, resolve_node_secrets, routing_node_dict
 from app.ollama_openai_bridge import (
     OpenAIStreamToOllama,
@@ -130,6 +130,19 @@ def _default_max_tokens(base_url: Optional[str]) -> int:
     if host == "anthropic.com" or host.endswith(".anthropic.com"):
         return ANTHROPIC_DEFAULT_MAX_TOKENS
     return DEFAULT_MAX_TOKENS
+
+
+def with_cache_headers(result: Any) -> Any:
+    """A plain answer that came from the response cache, as a response that says so.
+
+    ``proxy_request`` returns a plain answer as a dict, which cannot carry
+    headers. An endpoint that hands the answer straight to the client passes
+    it through here; anything else comes back untouched.
+    """
+    headers = request_facts.get("cache_headers")
+    if headers and isinstance(result, dict):
+        return JSONResponse(content=result, headers=headers)
+    return result
 
 
 # Native endpoints whose requests are model traffic (every /v1 POST is).
@@ -264,6 +277,8 @@ _CLIENT_HEADERS_BLOCKED_FOR_UPSTREAM = frozenset({
     "referer",
     "priority",
     "dnt",
+    # The client's word to the gateway's own response cache.
+    "x-maestro-cache",
 })
 
 # Header families blocked by prefix: browser fetch metadata / client hints,
@@ -2913,6 +2928,12 @@ class OllamaProxy:
             status_code if status_code is not None else 200, duration_ms,
             total_tokens or (prompt_tokens + completion_tokens), model_name,
         )
+        # How the request ended, for whoever finishes after the logger (the
+        # response cache keeps a streamed answer only if it ended well).
+        request_facts.note(
+            final_status=status_code if status_code is not None else 200, final_model=model_name,
+            final_prompt_tokens=prompt_tokens, final_completion_tokens=completion_tokens,
+        )
 
         from app.background_tasks import queue_activity_log_async
 
@@ -2931,7 +2952,50 @@ class OllamaProxy:
             model_group=request_facts.get("group"),
             served_base_url=request_facts.get("served_base_url"),
             cached_tokens=request_facts.get("cached_tokens"),
+            cache_status=request_facts.get(response_cache.STATUS),
+            cache_saved=request_facts.get(response_cache.SAVED),
         )
+
+    async def _serve_from_cache(
+        self,
+        entry: Dict[str, Any],
+        *,
+        username: Optional[str],
+        model_name: Optional[str],
+        endpoint: str,
+        source: Optional[str],
+        url_path: Optional[str],
+        start_time: float,
+    ) -> Any:
+        """Answer a request from the response cache, verbatim, and log it as a hit.
+
+        A plain answer is returned as the stored JSON, a streamed one as the
+        stored chunks. The log row carries no tokens — none were spent — and
+        what the original answer cost travels along as the saving.
+        """
+        meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+        headers = response_cache.hit_headers(entry)
+        request_facts.note(**{
+            response_cache.STATUS: "hit", response_cache.SAVED: meta, "cache_headers": headers,
+        })
+        served_by = meta.get("model") or model_name
+        if username and served_by:
+            await self._log_user_activity(
+                username=username,
+                model_name=served_by,
+                request_type=endpoint.replace('/api/', '').replace('/v1/', '') if endpoint != '/api/chat' else 'chat/completions',
+                status_code=200,
+                duration_ms=int((time.monotonic() - start_time) * 1000),
+                source=source or self._detect_request_source(endpoint),
+                url_path=url_path or endpoint,
+            )
+        if entry.get("kind") == "stream":
+            return StreamingResponse(
+                response_cache.replay_stream(entry.get("payload") or []),
+                media_type=entry.get("media_type") or "text/event-stream",
+                headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", **headers},
+            )
+        return entry.get("payload")
     
     @staticmethod
     def _fail_cache_member(rsnap: Optional[Dict[str, str]], current_model: Optional[str]) -> Optional[str]:
@@ -3108,6 +3172,14 @@ class OllamaProxy:
             raise
         # A streamed answer has not been produced yet: its trace is closed
         # when the stream is logged (_log_user_activity), with the real outcome.
+        cache_plan = request_facts.get(response_cache.PLAN)
+        if cache_plan is not None and request_facts.get(response_cache.STATUS) != "hit":
+            # A miss: keep the answer for the next identical request.
+            if isinstance(result, StreamingResponse):
+                result.body_iterator = response_cache.record_stream(
+                    cache_plan, result.body_iterator, result.media_type)
+            elif isinstance(result, dict):
+                await response_cache.store_plain(cache_plan, result)
         if not isinstance(result, StreamingResponse):
             close_trace(200)
             await live_events.end_current(200)
@@ -3446,6 +3518,26 @@ class OllamaProxy:
                 )
             except Exception as e:
                 logger.warning(f"[SystemPrompt] injection skipped due to error: {e}")
+
+        # Step 3.9: response cache. The body is final here (admin prompts are
+        # in), so the key covers everything the model would see. A hit ends
+        # the request; a miss leaves the plan for the wrapper, which stores
+        # the answer. The gateway's own calls stay out of it.
+        if data and isinstance(original_model, str) and not internal_calls.inside_internal_call():
+            cache_plan = response_cache.plan_for(
+                method=method, endpoint=endpoint, body=data, requested_model=original_model,
+                stream=bool(stream), username=username,
+                group=original_model if is_group_request else None,
+                headers=client_headers or condition_headers,
+            )
+            if cache_plan is not None:
+                request_facts.note(**{response_cache.PLAN: cache_plan})
+                cached = await response_cache.get(cache_plan.key) if cache_plan.lookup else None
+                if cached is not None and cached.get("kind") == ("stream" if stream else "plain"):
+                    return await self._serve_from_cache(
+                        cached, username=username, model_name=model_name, endpoint=endpoint,
+                        source=source, url_path=url_path, start_time=start_time,
+                    )
 
         # Validate data for POST requests
         if method.upper() == "POST" and not data:

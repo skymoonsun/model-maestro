@@ -422,3 +422,29 @@ async def test_a_group_routes_by_content_and_the_simulation_shows_why(session, m
     ]
     assert [call["data"]["model"] for call in classifier.calls] == ["router-model", "router-model"]
 
+
+# --- response cache switches of a group -------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_group_can_take_part_in_the_response_cache(session):
+    await _group()
+
+    by_default = await _update("fast", description="untouched")
+    switched_on = await _update("fast", cache_enabled=True, cache_scope="global")
+    kept = await _update("fast", description="unrelated edit")
+    switched_off = await _update("fast", cache_enabled=False)
+
+    assert (by_default.cache_enabled, by_default.cache_scope) == (False, "isolated")
+    assert (switched_on.cache_enabled, switched_on.cache_scope) == (True, "global")
+    assert (kept.cache_enabled, kept.cache_scope) == (True, "global")
+    assert (switched_off.cache_enabled, switched_off.cache_scope) == (False, "global")
+    assert model_group_manager.get_cache_settings("fast") == (False, "global")
+    assert model_group_manager.get_cache_settings("missing") == (False, "isolated")
+
+
+def test_an_unknown_cache_scope_is_refused():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        ModelGroupUpdateRequest(cache_scope="everyone")
+

@@ -154,6 +154,36 @@ async def test_rows_are_written_even_when_prices_cannot_be_read(session, monkeyp
     assert len(rows) == 2 and all(row.cost_usd is None and row.total_tokens == 1500 for row in rows)
 
 
+@pytest.mark.asyncio
+async def test_a_cache_hit_costs_nothing_and_records_what_it_saved(session):
+    await _world(session)
+    saved = {"model": "gpt-4o", "prompt_tokens": 1000, "completion_tokens": 500,
+             "served_base_url": "https://api.openai.com/v1"}
+
+    await bt.process_batch([
+        {**_log(served=None), "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+         "cache_status": "hit", "cache_saved": saved},
+        _log(),
+    ])
+
+    hit, miss = await _rows(session)
+    assert (hit.cache_status, float(hit.cost_usd), hit.node_id) == ("hit", 0.0, None)
+    assert float(hit.cost_saved_usd) == pytest.approx(0.0075)
+    assert (miss.cache_status, miss.cost_saved_usd) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_a_hit_on_an_unpriced_model_saved_an_unknown_amount(session):
+    await _world(session)
+
+    await bt.process_batch([{**_log("brand-new-model", None), "cache_status": "hit",
+                             "cache_saved": {"model": "brand-new-model", "prompt_tokens": 9,
+                                             "served_base_url": "https://api.openai.com/v1"}}])
+
+    (hit,) = await _rows(session)
+    assert (float(hit.cost_usd), hit.cost_saved_usd) == (0.0, None)
+
+
 # --- what the proxy notes for the log -------------------------------------------
 
 @pytest.fixture

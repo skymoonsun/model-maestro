@@ -32,6 +32,11 @@ DEFAULT_SYSTEM_CONFIG = {
     "search.web_search_url": "https://ollama.com/api/web_search",
     "search.web_search_api_key": "",
     "claude.streaming_enabled": "false",
+    # Response cache (app/response_cache.py): off until an admin turns it on.
+    "cache.enabled": "false",
+    "cache.ttl_sec": "3600",
+    "cache.allow_nonzero_temperature": "false",
+    "cache.ungrouped_enabled": "false",
 }
 
 # Default ollama unsupported params
@@ -209,6 +214,7 @@ class ConfigManager:
             "search": {},
             "tunnel": {},
             "claude": {},
+            "cache": {},
             "ollama_unsupported_params": self.get_ollama_unsupported_params(),
         }
 

@@ -321,6 +321,19 @@ async def cost_unpriced(window: CostFilter = Depends(cost_filter), admin: str = 
         return [] if selected is None else await CostReportRepository(session).unpriced(selected)
 
 
+@router.get("/cache")
+async def cost_cache(window: CostFilter = Depends(cost_filter), admin: str = Depends(verify_admin)) -> Dict[str, Any]:
+    """How many requests the response cache answered and what asking a model would have cost.
+
+    A hit whose model has no price counts as a hit but adds nothing to the saving.
+    """
+    async with async_session_maker() as session:
+        selected = await _window(session, window)
+        if selected is None:
+            return {"requests": 0, "hits": 0, "hit_rate": 0.0, "cost_saved_usd": 0.0}
+        return await CostReportRepository(session).cache(selected)
+
+
 # --- pricing what already happened ----------------------------------------------
 
 class RepriceRequest(BaseModel):

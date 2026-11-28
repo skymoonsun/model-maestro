@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 NO_COST: Dict[str, Any] = {
     "node_id": None, "cached_tokens": None, "cost_usd": None,
     "price_input_per_1m": None, "price_output_per_1m": None, "billing_mode": None,
+    "cost_saved_usd": None,
 }
 
 
@@ -62,6 +63,21 @@ def _names_for(model_name: Optional[str], node: Optional[Mapping[str, Any]]) -> 
     return names
 
 
+def saved_fields(
+    saved: Any, nodes: List[Dict[str, Any]], manager: PriceManager = price_manager
+) -> Dict[str, Any]:
+    """The cost columns of a response-cache hit: it cost nothing, and saved what the original answer cost."""
+    fields = dict(NO_COST)
+    fields["cost_usd"] = Decimal(0)
+    if not isinstance(saved, Mapping):
+        return fields
+    node = node_for_base_url(nodes, saved.get("served_base_url"))
+    price, _ = manager.resolve(_names_for(saved.get("model"), node), node)
+    fields["cost_saved_usd"] = compute_cost(
+        saved.get("prompt_tokens") or 0, saved.get("completion_tokens") or 0, price)
+    return fields
+
+
 def cost_fields(
     model_name: Optional[str],
     prompt_tokens: int,
@@ -96,7 +112,10 @@ async def price_log_rows(session: AsyncSession, rows: List[Dict[str, Any]], raw:
     nodes: List[Dict[str, Any]] = []
     try:
         await price_manager.ensure_loaded()
-        if any(entry.get("served_base_url") for entry in raw):
+        if any(
+            entry.get("served_base_url") or (entry.get("cache_saved") or {}).get("served_base_url")
+            for entry in raw
+        ):
             nodes = await load_nodes(session)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[Cost] prices or nodes unavailable, rows are written without a cost: {exc}")
@@ -106,6 +125,9 @@ async def price_log_rows(session: AsyncSession, rows: List[Dict[str, Any]], raw:
 
     for row, entry in zip(rows, raw):
         try:
+            if entry.get("cache_status") == "hit":
+                row.update(saved_fields(entry.get("cache_saved"), nodes))
+                continue
             row.update(cost_fields(
                 row.get("model_name"), row.get("prompt_tokens") or 0, row.get("completion_tokens") or 0,
                 entry.get("cached_tokens"), node_for_base_url(nodes, entry.get("served_base_url")),

@@ -318,3 +318,25 @@ async def test_repricing_works_in_bounded_steps_and_leaves_priced_rows_alone(ses
 
     assert (step["updated"], step["remaining"]) == (1, 1)
     assert (await _report("cost_by_model"))[0]["cost_usd"] == pytest.approx(0.75)  # history is not rewritten
+
+
+# --- the response cache in the reports --------------------------------------------
+
+@pytest.mark.asyncio
+async def test_cache_report_counts_hits_and_what_they_saved(session):
+    await _traffic(session)
+    session.add_all([
+        _row(cost="0", tokens=0, cache_status="hit", cost_saved_usd=Decimal("0.40"), node_id=None, group="fast"),
+        _row(cost="0", tokens=0, cache_status="hit", cost_saved_usd=None, node_id=None, group="fast"),
+    ])
+    await session.commit()
+
+    report = await _report("cost_cache")
+    one_group = await _report("cost_cache", group="fast")
+
+    assert (report["requests"], report["hits"]) == (7, 2)
+    assert report["hit_rate"] == pytest.approx(2 / 7) and report["cost_saved_usd"] == pytest.approx(0.40)
+    assert (one_group["requests"], one_group["hits"]) == (4, 2)
+    assert (await _report("cost_cache", user="nobody")) == {
+        "requests": 0, "hits": 0, "hit_rate": 0.0, "cost_saved_usd": 0.0}
+

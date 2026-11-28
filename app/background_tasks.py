@@ -43,6 +43,8 @@ async def queue_activity_log_async(
     model_group: Optional[str] = None,
     served_base_url: Optional[str] = None,
     cached_tokens: Optional[int] = None,
+    cache_status: Optional[str] = None,
+    cache_saved: Optional[Dict[str, Any]] = None,
 ):
     """
     Add activity log to Redis queue for background processing
@@ -62,6 +64,8 @@ async def queue_activity_log_async(
         model_group: The group the request was addressed to, if it was
         served_base_url: Address of the node that served it (the writer turns it into a node id)
         cached_tokens: Prompt tokens the provider read from its cache
+        cache_status: "hit" when the answer came from the response cache
+        cache_saved: For a hit, what the original answer used (tokens, model, node address)
     """
     try:
         if not redis_manager._connected or not redis_manager.redis_client:
@@ -84,6 +88,8 @@ async def queue_activity_log_async(
             "model_group": model_group,
             "served_base_url": served_base_url,
             "cached_tokens": cached_tokens,
+            "cache_status": cache_status,
+            "cache_saved": cache_saved,
             "timestamp": datetime.utcnow().isoformat()
         }
         
@@ -199,6 +205,7 @@ async def process_batch(batch: List[Dict[str, Any]]):
                     "duration_ms": log.get('duration_ms'),
                     "error_message": log.get('error_message'),
                     "model_group": log.get('model_group'),
+                    "cache_status": log.get('cache_status'),
                 })
 
                 # Aggregate tokens per user for a single cache update per user

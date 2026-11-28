@@ -358,6 +358,10 @@ async def update_model_group(
         for limit in ("auto_max_input_tokens", "auto_daily_request_cap"):
             if limit in request.model_fields_set:
                 setattr(current_group, limit, getattr(request, limit))
+        if request.cache_enabled is not None:
+            current_group.cache_enabled = request.cache_enabled
+        if request.cache_scope is not None:
+            current_group.cache_scope = request.cache_scope
         if categories_sent:
             current_group.content_categories = categories_after or None
         if router_model_sent:
@@ -785,6 +789,8 @@ async def _build_group_detail_response(
         auto_daily_request_cap=_int_or_none(getattr(group, "auto_daily_request_cap", None)),
         content_categories=_list_or_none(getattr(group, "content_categories", None)),
         router_model=_str_or_none(getattr(group, "router_model", None)),
+        cache_enabled=getattr(group, "cache_enabled", None) is True,
+        cache_scope="global" if getattr(group, "cache_scope", None) == "global" else "isolated",
         created_at=created_at.isoformat() if created_at else None,
         updated_at=updated_at.isoformat() if updated_at else None,
         members=await _members_to_response(session, members),
