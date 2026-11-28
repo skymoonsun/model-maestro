@@ -40,7 +40,7 @@ from app.config import get_settings, model_mapper, model_group_manager, get_cont
 from app.user_manager import user_manager
 from app.auth import get_current_user
 from app.google_proxy import proxy_antigravity_request
-from app.services import attempt_trail
+from app.services import attempt_trail, live_events
 from app import auto_model, flow_routing, internal_calls, request_facts, routing_trace
 from app.node_credentials import CredentialUnavailable, resolve_node_secrets, routing_node_dict
 from app.ollama_openai_bridge import (
@@ -130,6 +130,10 @@ def _default_max_tokens(base_url: Optional[str]) -> int:
     if host == "anthropic.com" or host.endswith(".anthropic.com"):
         return ANTHROPIC_DEFAULT_MAX_TOKENS
     return DEFAULT_MAX_TOKENS
+
+
+# Native endpoints whose requests are model traffic (every /v1 POST is).
+_LIVE_NATIVE_ENDPOINTS = ("/api/chat", "/api/generate", "/api/embed", "/api/embeddings")
 
 
 def _strip_internal_for_wire(data: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -1490,6 +1494,7 @@ class OllamaProxy:
                 f"[FAILOVER] Error {status_code}, trying fallback model: {fallback_model}"
             )
         tried_models.add(fallback_model)
+        await live_events.update_current(model=fallback_model)
 
         current_data = current_data.copy()
         current_data["model"] = fallback_model
@@ -2904,6 +2909,10 @@ class OllamaProxy:
         # routing trace with the outcome. Done first so that a failing log
         # queue cannot keep the trace open.
         routing_trace.finish(status_code if status_code is not None else 200, duration_ms)
+        await live_events.end_current(
+            status_code if status_code is not None else 200, duration_ms,
+            total_tokens or (prompt_tokens + completion_tokens), model_name,
+        )
 
         from app.background_tasks import queue_activity_log_async
 
@@ -3067,6 +3076,16 @@ class OllamaProxy:
         # over the body as it was sent) and would let it pin nodes or forge
         # that state: drop it before anything reads it.
         data = _strip_internal_for_wire(data)
+        # The live view (services/live_events.py) follows model traffic only,
+        # and not the calls the gateway makes for itself.
+        requested = (data.get("model") or data.get("name")) if isinstance(data, dict) else None
+        if (
+            method.upper() == "POST" and isinstance(requested, str) and requested
+            and (endpoint.startswith("/v1/") or endpoint in _LIVE_NATIVE_ENDPOINTS)
+            and not internal_calls.inside_internal_call()
+        ):
+            await live_events.start_current(
+                username, requested, source or self._detect_request_source(endpoint), url_path or endpoint)
 
         def close_trace(status_code: int) -> None:
             routing_trace.finish(status_code, int((time.monotonic() - started) * 1000))
@@ -3079,16 +3098,23 @@ class OllamaProxy:
             )
         except HTTPException as exc:
             close_trace(exc.status_code)
+            await live_events.end_current(exc.status_code)  # no-op when the logger already ended it
             if isinstance(exc.detail, str):
                 exc.detail = attempt_trail.with_summary(exc.detail)
             raise
         except Exception:
             close_trace(500)
+            await live_events.end_current(500)
             raise
         # A streamed answer has not been produced yet: its trace is closed
         # when the stream is logged (_log_user_activity), with the real outcome.
         if not isinstance(result, StreamingResponse):
             close_trace(200)
+            await live_events.end_current(200)
+        elif live_events.is_tracked():
+            # The logger ends a stream with its real outcome; this covers the
+            # streams it never sees (client gone, nobody to log for).
+            result.body_iterator = live_events.end_after_body(result.body_iterator)
         return result
 
     async def _proxy_request_inner(
@@ -3178,6 +3204,11 @@ class OllamaProxy:
                 _group_fallback_ok_ctx.set(is_group_request)
                 if is_group_request:
                     request_facts.note(group=original_model)
+                resolved_name = (data.get('model') or data.get('name')) if isinstance(data, dict) else None
+                await live_events.update_current(
+                    model=resolved_name if isinstance(resolved_name, str) else None,
+                    group=original_model if is_group_request else None,
+                )
 
         # Extract model name for node selection and logging
         model_name = None
@@ -4728,6 +4759,7 @@ class OllamaProxy:
                         if fallback_model and (flow_decided or fallback_model not in tried_models):
                             logger.warning(f"[FAILOVER] Connection error, trying fallback model: {fallback_model}")
                             tried_models.add(fallback_model)
+                            await live_events.update_current(model=fallback_model)
 
                             current_data = original_data.copy() if original_data else {}
                             current_data['model'] = fallback_model
@@ -5364,6 +5396,7 @@ class OllamaProxy:
                     if fallback_model and (flow_decided or fallback_model not in tried_models):
                         logger.warning(f"[FAILOVER] Connection error, trying fallback model: {fallback_model}")
                         tried_models.add(fallback_model)
+                        await live_events.update_current(model=fallback_model)
 
                         current_data = data.copy() if data else {}
                         current_data['model'] = fallback_model
