@@ -224,7 +224,7 @@ async def test_failover_from_an_openai_compatible_node_to_ollama_keeps_ollama_pa
 # Default max_tokens
 # --------------------------------------------------------------------------
 
-async def _body_dispatched_to(monkeypatch, base_url, body):
+async def _body_dispatched_to(monkeypatch, base_url, body, endpoint="/v1/chat/completions"):
     """The body the proxy hands to the failover wrapper for a request routed to ``base_url``."""
     from app.services.system_prompt_service import system_prompt_service
 
@@ -254,7 +254,7 @@ async def _body_dispatched_to(monkeypatch, base_url, body):
     monkeypatch.setattr(proxy, "_non_streaming_with_failover", dispatch)
     monkeypatch.setattr(system_prompt_service, "apply_to_request", no_system_prompts)
 
-    await proxy.proxy_request(method="POST", endpoint="/v1/chat/completions", data=body)
+    await proxy.proxy_request(method="POST", endpoint=endpoint, data=body)
     return captured
 
 
@@ -276,3 +276,29 @@ async def test_a_client_supplied_limit_is_left_alone(monkeypatch):
     )
 
     assert sent["max_tokens"] == 512
+
+
+@pytest.mark.asyncio
+async def test_an_ollama_client_limit_counts_as_a_client_supplied_limit(monkeypatch):
+    # /api/chat carries its output limit in options.num_predict; a default
+    # max_tokens added on top would silently replace it on the node.
+    sent = await _body_dispatched_to(
+        monkeypatch, "http://vllm:8000",
+        {"model": "m", "messages": [], "options": {"num_predict": 64}}, endpoint="/api/chat",
+    )
+
+    assert "max_tokens" not in sent
+    assert sent["options"] == {"num_predict": 64}
+
+
+@pytest.mark.asyncio
+async def test_an_unlimited_ollama_client_still_gets_the_default(monkeypatch):
+    # num_predict -1 means "no limit" to Ollama; there is nothing to send to
+    # an OpenAI-compatible node, which then needs the default like any other.
+    sent = await _body_dispatched_to(
+        monkeypatch, "http://vllm:8000",
+        {"model": "m", "messages": [], "options": {"num_predict": -1}}, endpoint="/api/chat",
+    )
+
+    assert sent["max_tokens"] == DEFAULT_MAX_TOKENS
+

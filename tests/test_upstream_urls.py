@@ -15,7 +15,12 @@ Node types and what their ``base_url`` means:
 import pytest
 
 from app.proxy import OllamaProxy
-from app.upstream_urls import compose_upstream_url, norm_base_for_match, same_base
+from app.upstream_urls import (
+    base_url_from_request_url,
+    compose_upstream_url,
+    norm_base_for_match,
+    same_base,
+)
 
 CASES = [
     # node_type, base_url, endpoint, expected
@@ -84,3 +89,41 @@ def test_same_base():
     assert not same_base("https://api.openai.com/v1", "https://api.other.com/v1")
     assert not same_base("", "https://api.openai.com/v1")
     assert not same_base(None, None)
+
+
+# --- Ollama-native endpoints on OpenAI-compatible nodes -----------------------
+
+@pytest.mark.parametrize("base_url, node_type, endpoint, expected", [
+    ("https://api.openai.com/v1", "openai", "/api/chat", "https://api.openai.com/v1/chat/completions"),
+    ("https://api.deepinfra.com/v1/openai", "openai", "/api/chat",
+     "https://api.deepinfra.com/v1/openai/chat/completions"),
+    ("https://api.perplexity.ai", "openai", "/api/chat", "https://api.perplexity.ai/chat/completions"),
+    ("http://vllm:8000", "vllm", "/api/chat", "http://vllm:8000/v1/chat/completions"),
+    ("http://vllm:8000/v1", "vllm", "/api/chat", "http://vllm:8000/v1/chat/completions"),
+    ("https://api.openai.com/v1", "openai", "/api/embed", "https://api.openai.com/v1/embeddings"),
+    ("http://vllm:8000", "vllm", "/api/embeddings", "http://vllm:8000/v1/embeddings"),
+])
+def test_native_chat_and_embed_go_to_the_openai_endpoint_of_the_node(base_url, node_type, endpoint, expected):
+    assert compose_upstream_url(base_url, endpoint, node_type) == expected
+
+
+@pytest.mark.parametrize("endpoint", ["/api/chat", "/api/embed", "/api/tags", "/api/generate"])
+def test_native_endpoints_stay_native_on_an_ollama_node(endpoint):
+    assert compose_upstream_url("http://ollama:11434", endpoint, "ollama") == f"http://ollama:11434{endpoint}"
+
+
+def test_native_endpoint_without_an_openai_counterpart_is_not_rewritten():
+    assert compose_upstream_url("http://vllm:8000", "/api/generate", "vllm") == "http://vllm:8000/api/generate"
+
+
+@pytest.mark.parametrize("base_url, node_type", [
+    ("https://api.openai.com/v1", "openai"),
+    ("https://api.deepinfra.com/v1/openai", "openai"),
+    ("https://api.perplexity.ai", "openai"),
+    ("http://vllm:8000", "vllm"),
+    ("http://ollama:11434", "ollama"),
+])
+def test_node_is_recognised_from_a_url_built_for_a_native_endpoint(base_url, node_type):
+    url = compose_upstream_url(base_url, "/api/chat", node_type)
+
+    assert same_base(base_url_from_request_url(url, "/api/chat"), base_url)

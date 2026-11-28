@@ -41,6 +41,15 @@ from app.auth import get_current_user
 from app.google_proxy import proxy_antigravity_request
 from app.services import attempt_trail
 from app.node_credentials import CredentialUnavailable, resolve_node_secrets, routing_node_dict
+from app.ollama_openai_bridge import (
+    OpenAIStreamToOllama,
+    is_bridged,
+    is_embed_endpoint,
+    ollama_chat_to_openai,
+    ollama_embed_to_openai,
+    openai_completion_to_ollama,
+    openai_embed_to_ollama,
+)
 from app.upstream_urls import (
     base_url_from_request_url,
     compose_upstream_url as _compose_upstream_url,
@@ -3221,8 +3230,13 @@ class OllamaProxy:
                 is_nvidia or
                 (node_headers and str(node_headers.get('x-skip-max-tokens-injection', '')).lower() in ('true', '1', 'yes'))
             )
+            # An Ollama client states its limit as options.num_predict; the
+            # bridge turns that into max_tokens, so a default added here would
+            # replace it. (A negative value means "no limit" and sends nothing.)
+            _num_predict = data['options'].get('num_predict') if isinstance(data.get('options'), dict) else None
+            _client_limit = isinstance(_num_predict, int) and not isinstance(_num_predict, bool) and _num_predict >= 0
             # Agent Router specifically rejects injected max_tokens with content-blocked error.
-            if not skip_max_tokens and base_url and 'agentrouter' not in base_url and 'max_tokens' not in data and 'max_completion_tokens' not in data:
+            if not skip_max_tokens and not _client_limit and base_url and 'agentrouter' not in base_url and 'max_tokens' not in data and 'max_completion_tokens' not in data:
                 default_max_tokens = _default_max_tokens(base_url)
                 data['max_tokens'] = default_max_tokens
                 logger.info(f"[vLLM] Default max_tokens={default_max_tokens} injected for model {model_name}")
@@ -3726,9 +3740,15 @@ class OllamaProxy:
 
                     # The body for THIS node. current_data stays complete so the
                     # next attempt (possibly another node type) adapts from it.
-                    wire_data = _strip_node_specific_params(
-                        _strip_internal_for_wire(current_data), current_node_type, current_base_url
-                    )
+                    # An Ollama-native chat on an OpenAI-compatible node is
+                    # spoken in OpenAI's format and translated back below;
+                    # decided per attempt, because a failover may change the
+                    # node type.
+                    bridged = is_bridged(endpoint, current_node_type)
+                    wire_data = _strip_internal_for_wire(current_data)
+                    if bridged and isinstance(wire_data, dict):
+                        wire_data = ollama_chat_to_openai(wire_data, stream=True)
+                    wire_data = _strip_node_specific_params(wire_data, current_node_type, current_base_url)
 
                     # Log full outgoing request body and headers for debugging (debug level only)
                     if wire_data:
@@ -3933,6 +3953,14 @@ class OllamaProxy:
                         is_kimi_model = 'kimi' in current_model.lower() or 'moonshot' in current_model.lower()
                         is_deepseek_model = 'deepseek' in current_model.lower() or 'ds-' in current_model.lower()
 
+                        # The node answers in OpenAI SSE; an Ollama-native
+                        # client reads NDJSON. Every line goes through the
+                        # translator instead of the SSE handling below.
+                        native_stream = (
+                            OpenAIStreamToOllama(response_model or model_mapper.get_display_model_name(current_model))
+                            if bridged else None
+                        )
+
                         # aiter_bytes, not aiter_raw: raw does not undo
                         # Content-Encoding. A gzip-compressed SSE stream read raw
                         # has no line starting with "data: ", so nothing is parsed
@@ -3957,6 +3985,10 @@ class OllamaProxy:
 
                             while b'\n' in buffer:
                                 line, buffer = buffer.split(b'\n', 1)
+                                if line and native_stream is not None:
+                                    for _frame in native_stream.feed(line):
+                                        yield _frame
+                                    continue
                                 if line:
                                     try:
                                         if line.startswith(b'data: '):
@@ -4374,6 +4406,27 @@ class OllamaProxy:
                                     except (_json_decode_error, UnicodeDecodeError) as e:
                                         logger.warning(f"[STREAM] Buffer parse error: {e}, buffer: {line[:100]!r}")
                                         yield line + b'\n'
+
+                        if native_stream is not None:
+                            # A last line without a newline, then the closing
+                            # frame for providers that never send [DONE].
+                            for _frame in native_stream.feed(buffer) + native_stream.finish():
+                                yield _frame
+                            prompt_tokens = native_stream.prompt_tokens or prompt_tokens
+                            completion_tokens = native_stream.completion_tokens or completion_tokens
+                            if native_stream.error:
+                                # The node reported a failure inside a stream
+                                # that had already answered 200: the client got
+                                # the error frame, and nothing else records it.
+                                await self._record_node_metric_bg(
+                                    current_base_url, self._elapsed_ms(attempt_started), ok=False
+                                )
+                                await self._log_stream_failure(
+                                    username=username, model_name=current_model, endpoint=endpoint,
+                                    source=source, url_path=url_path, status_code=502,
+                                    error_message=native_stream.error, started_at=start_time,
+                                )
+                                return
 
                         await self._record_node_metric_bg(
                             current_base_url, self._elapsed_ms(attempt_started), ok=True
@@ -4851,9 +4904,17 @@ class OllamaProxy:
 
                 # The body for THIS node. current_data stays complete so the
                 # next attempt (possibly another node type) adapts from it.
-                wire_data = _strip_node_specific_params(
-                    _strip_internal_for_wire(current_data), current_node_type, current_base_url
-                )
+                # An Ollama-native chat or embedding on an OpenAI-compatible
+                # node is spoken in OpenAI's format and translated back below;
+                # decided per attempt, because a failover may change the node type.
+                bridged = method.upper() == "POST" and is_bridged(endpoint, current_node_type)
+                wire_data = _strip_internal_for_wire(current_data)
+                if bridged and isinstance(wire_data, dict):
+                    wire_data = (
+                        ollama_embed_to_openai(wire_data) if is_embed_endpoint(endpoint)
+                        else ollama_chat_to_openai(wire_data, stream=False)
+                    )
+                wire_data = _strip_node_specific_params(wire_data, current_node_type, current_base_url)
 
                 # Log full outgoing request body and headers for debugging (debug level only)
                 if wire_data:
@@ -5017,6 +5078,14 @@ class OllamaProxy:
                     response_data = self._map_openai_models_list(response_data)
                 elif is_openai_endpoint:
                     response_data = await self._map_model_from_ollama(response_data, override_model=response_model)
+                elif bridged and is_embed_endpoint(endpoint):
+                    response_data = openai_embed_to_ollama(
+                        response_data, endpoint, response_model or model_mapper.get_display_model_name(current_model),
+                    )
+                elif bridged and isinstance(response_data, dict) and "choices" in response_data:
+                    response_data = openai_completion_to_ollama(
+                        response_data, response_model or model_mapper.get_display_model_name(current_model),
+                    )
                 else:
                     response_data = self._map_native_ollama_response(response_data)
                     # Native Ollama bodies name the model in `model` (chat /

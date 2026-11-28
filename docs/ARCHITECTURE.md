@@ -89,6 +89,7 @@ Uses `httpx` (with HTTP/2 support) to forward requests to the selected Ollama no
 - **Request source detection**: Identifies the client (Cursor, Claude, OpenClaw, Grafana, Ollama Native, OpenAI-Compatible) for usage analytics
 - **Node prefix routing**: Parses `node:{code}:{model}` syntax to force direct node selection
 - **vLLM proxying**: Forwards `Authorization: Bearer` headers to vLLM nodes and handles OpenAI-compatible responses
+- **Ollama-native ↔ OpenAI bridge** (`app/ollama_openai_bridge.py`): `/api/chat` and the embedding endpoints routed to an `openai` / `vllm` node are sent to the node's OpenAI endpoint with a translated body, and the answer is translated back to Ollama's format (NDJSON when streaming). Decided per attempt, so failover can move between the two kinds of node.
 - Failover retries across nodes and model group members
 
 ### 6. Node Manager (`app/node_manager.py`)
