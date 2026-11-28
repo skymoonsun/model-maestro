@@ -12,9 +12,11 @@ except ImportError:
     _json_loads = _json_lib.loads
     _json_dumps = lambda obj: _json_lib.dumps(obj, ensure_ascii=False)
 
+import json
 import logging
 from datetime import datetime
 from typing import List, Dict, Any, Optional
+from app.node_credentials import CredentialUnavailable, resolve_node_secrets
 from app.redis import redis_manager
 
 logger = logging.getLogger(__name__)
@@ -37,7 +39,13 @@ async def queue_activity_log_async(
     duration_ms: Optional[int] = None,
     error_message: Optional[str] = None,
     source: Optional[str] = None,
-    url_path: Optional[str] = None
+    url_path: Optional[str] = None,
+    model_group: Optional[str] = None,
+    served_base_url: Optional[str] = None,
+    cached_tokens: Optional[int] = None,
+    cache_status: Optional[str] = None,
+    cache_saved: Optional[Dict[str, Any]] = None,
+    trace_id: Optional[str] = None,
 ):
     """
     Add activity log to Redis queue for background processing
@@ -54,6 +62,12 @@ async def queue_activity_log_async(
         error_message: Error message for failed requests
         source: Request source/client identifier (Cursor, Claude, etc.)
         url_path: Full request URL path
+        model_group: The group the request was addressed to, if it was
+        served_base_url: Address of the node that served it (the writer turns it into a node id)
+        cached_tokens: Prompt tokens the provider read from its cache
+        cache_status: "hit" when the answer came from the response cache
+        cache_saved: For a hit, what the original answer used (tokens, model, node address)
+        trace_id: Id of the request's exported trace, when tracing is on
     """
     try:
         if not redis_manager._connected or not redis_manager.redis_client:
@@ -73,6 +87,12 @@ async def queue_activity_log_async(
             "error_message": error_message,
             "source": source,
             "url_path": url_path,
+            "model_group": model_group,
+            "served_base_url": served_base_url,
+            "cached_tokens": cached_tokens,
+            "cache_status": cache_status,
+            "cache_saved": cache_saved,
+            "trace_id": trace_id,
             "timestamp": datetime.utcnow().isoformat()
         }
         
@@ -187,11 +207,19 @@ async def process_batch(batch: List[Dict[str, Any]]):
                     "status_code": log.get('status_code'),
                     "duration_ms": log.get('duration_ms'),
                     "error_message": log.get('error_message'),
+                    "model_group": log.get('model_group'),
+                    "cache_status": log.get('cache_status'),
+                    "trace_id": log.get('trace_id'),
                 })
 
                 # Aggregate tokens per user for a single cache update per user
                 if user_id:
                     tokens_per_user[username] = tokens_per_user.get(username, 0) + (log.get('total_tokens', 0) or 0)
+
+            # 2.5 What each request cost (node, price, cost columns).
+            from app.services.cost_service import price_log_rows
+
+            await price_log_rows(session, logs_to_insert, batch)
 
             # 3. Bulk insert all activity logs (single INSERT)
             if logs_to_insert:
@@ -300,20 +328,10 @@ async def node_health_check_task():
                 async def _check_one(node):
                     node_type = getattr(node, 'node_type', 'ollama')
                     check_timeout = 12.0 if node_type == 'bedrock' else 3.0
-                    is_healthy, error, updated_headers = await node_manager.health_check_node(
-                        node.base_url,
-                        node.api_key,
-                        timeout=check_timeout,
-                        node_type=node_type,
-                        headers=getattr(node, 'headers', None),
-                        oauth_tokens=getattr(node, 'oauth_tokens', None),
-                        project_id=getattr(node, 'project_id', None),
-                        aws_secret_key=getattr(node, 'aws_secret_key', None),
-                        aws_region=getattr(node, 'aws_region', None),
-                        aws_session_token=getattr(node, 'aws_session_token', None),
-                        bedrock_auth_mode=getattr(node, 'bedrock_auth_mode', None),
-                        health_check_url=getattr(node, 'health_check_url', None),
-                        auto_cookie_refresh=getattr(node, 'auto_cookie_refresh', False),
+                    # Resolves the node's vault credential; updated_headers
+                    # is already stripped of the credential's auth headers.
+                    is_healthy, error, updated_headers = await node_manager.health_check_node_row(
+                        node, timeout=check_timeout
                     )
                     return node, is_healthy, error, updated_headers
 
@@ -495,6 +513,14 @@ async def model_warmup_task():
                         logger.info(f"[WARMUP] Node '{node.name}' no longer active, skipping")
                         continue
 
+                    try:
+                        secrets = resolve_node_secrets(fresh)
+                    except CredentialUnavailable as exc:
+                        logger.warning(f"[WARMUP] Node '{node.name}' skipped: {exc}")
+                        continue
+                    warm_base_url = secrets.base_url or fresh.base_url
+                    warm_headers = secrets.headers_for(getattr(fresh, 'headers', None))
+
                     # Warm up models concurrently with a shared client
                     async with httpx.AsyncClient(
                         timeout=httpx.Timeout(30.0, connect=5.0),
@@ -505,8 +531,8 @@ async def model_warmup_task():
                         async def _warmup_with_limit(name: str) -> bool:
                             async with semaphore:
                                 return await _warmup_model_on_node(
-                                    client, node.base_url, node.api_key, name,
-                                    node_headers=getattr(node, 'headers', None)
+                                    client, warm_base_url, secrets.bearer_key, name,
+                                    node_headers=warm_headers
                                 )
 
                         results = await asyncio.gather(
@@ -660,7 +686,7 @@ async def model_keep_warm_task():
                 # Fall back to mapped real names that are still available in node_models
                 await model_mapper.ensure_loaded()
                 seen: set[str] = set()
-                for real_name in model_mapper._mappings.values():
+                for real_name in model_mapper.all_real_names():
                     if not real_name or real_name in seen:
                         continue
                     if real_name not in db_available:
@@ -699,6 +725,30 @@ async def model_keep_warm_task():
     logger.info("[WARMUP] Model keep-warm task stopped")
 
 
+async def price_catalog_sync_task():
+    """Read the public price catalog on a schedule, when ``PRICE_CATALOG_SYNC_HOURS`` is set.
+
+    Off by default: the gateway does not contact the catalog unless told to.
+    """
+    from app.config import get_settings
+
+    hours = get_settings().price_catalog_sync_hours
+    if not hours or hours <= 0:
+        return
+    from app.services.cost_service import sync_catalog
+
+    while not NODE_TASK_SHUTDOWN_EVENT.is_set():
+        try:
+            counts = await sync_catalog()
+            logger.info(f"[Costs] price catalog synced: {counts}")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Costs] price catalog sync failed: {e}")
+        try:
+            await asyncio.wait_for(NODE_TASK_SHUTDOWN_EVENT.wait(), timeout=hours * 3600)
+        except asyncio.TimeoutError:
+            continue
+
+
 async def start_background_tasks():
     """Start all background task processors"""
     # Start activity log processor
@@ -715,6 +765,9 @@ async def start_background_tasks():
 
     # Start model warmup task
     asyncio.create_task(model_warmup_task())
+
+    # Price catalog: only when an interval is configured (off by default)
+    asyncio.create_task(price_catalog_sync_task())
 
     logger.info("All background tasks started")
 

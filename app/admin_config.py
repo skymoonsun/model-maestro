@@ -135,6 +135,10 @@ async def update_system_config(
         for key, value in update.claude.items():
             updates[f"claude.{key}"] = str(value)
 
+    if update.cache:
+        for key, value in update.cache.items():
+            updates[f"cache.{key}"] = str(value).lower() if isinstance(value, bool) else str(value)
+
     if update.ollama_unsupported_params is not None:
         updates["ollama_unsupported_params"] = json.dumps(update.ollama_unsupported_params)
 
@@ -221,6 +225,7 @@ async def create_model_config(
             request=request
         )
         await config_manager.invalidate()
+        await config_manager.load_all()
         
         return ModelConfigResponse(
             id=config.id,
@@ -267,6 +272,7 @@ async def update_model_config(
             request=request
         )
         await config_manager.invalidate()
+        await config_manager.load_all()
         
         return ModelConfigResponse(
             id=config.id,
@@ -310,6 +316,7 @@ async def delete_model_config(
             request=request
         )
         await config_manager.invalidate()
+        await config_manager.load_all()
     
     return None
 
@@ -377,6 +384,7 @@ async def create_tool_set(
             request=request
         )
         await config_manager.invalidate()
+        await config_manager.load_all()
         
         return ToolSetResponse(
             id=ts.id,
@@ -420,6 +428,7 @@ async def update_tool_set(
             request=request
         )
         await config_manager.invalidate()
+        await config_manager.load_all()
         
         return ToolSetResponse(
             id=ts.id,
@@ -455,6 +464,7 @@ async def delete_tool_set(
             request=request
         )
         await config_manager.invalidate()
+        await config_manager.load_all()
     
     return None
 

@@ -12,21 +12,27 @@ Endpoints:
     PATCH /admin/models/nodes/{node_id}/{model_name}/available -> Toggle model availability
 """
 
+import asyncio
 import httpx
 import json
 import logging
+from collections import defaultdict
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.auth import verify_admin
 from app.config import get_settings, model_mapper, format_context_length
+from app.node_credentials import CredentialUnavailable, routing_node_dict, upstream_auth_headers
+from app.upstream_urls import OPENAI_COMPATIBLE_NODE_TYPES, compose_upstream_url, is_openai_compatible
 from app.models import (
     ModelPullRequest,
     OllamaModelListItem,
     VllmModelListItem,
     ModelShowResponse,
     ModelMappingResponse,
+    ModelMetadataResponse,
+    ModelMetadataUpdateRequest,
     SyncCapabilitiesResponse,
     SyncVllmMetaResponse,
 )
@@ -240,7 +246,7 @@ async def list_vllm_models(admin: str = Depends(verify_admin)):
             .join(OllamaNode, NodeModel.node_id == OllamaNode.id)
             .where(
                 and_(
-                    OllamaNode.node_type == 'vllm',
+                    OllamaNode.node_type.in_(OPENAI_COMPATIBLE_NODE_TYPES),
                     OllamaNode.is_active == True,
                 )
             )
@@ -788,18 +794,86 @@ async def delete_ollama_model(
 # Capabilities Sync
 # =============================================================================
 
+# Upper bound on concurrent upstream calls during a sync. Sequentially the
+# request took (number of models x timeout) as soon as one node stopped
+# answering, and timed out as a 500 in the admin UI.
+_META_SYNC_CONCURRENCY = 8
+# After this many consecutive transport failures a node is given up on and
+# its remaining models are skipped.
+_META_SYNC_NODE_GIVE_UP = 5
+
+
+async def _sync_target_for(mapping: Any, session: Any) -> Dict[str, Any]:
+    """The node that should answer for a mapping: ``{"base_url", "node_type", "node"}``.
+
+    Prefers an Ollama node that lists the model (under its real name, then its
+    display name), then an OpenAI-compatible one; falls back to the default
+    Ollama URL when no node lists it.
+    """
+    from app.node_manager import node_manager
+
+    try:
+        for name in (mapping.real_name, mapping.display_name):
+            nodes = await node_manager.get_nodes_for_model(name, session)
+            if not nodes:
+                continue
+            ollama_nodes = [n for n in nodes if n.get('node_type') == 'ollama']
+            vllm_nodes = [n for n in nodes if is_openai_compatible(n.get('node_type'))]
+            chosen = ollama_nodes[0] if ollama_nodes else (vllm_nodes[0] if vllm_nodes else nodes[0])
+            return {
+                "base_url": chosen["base_url"].rstrip("/"),
+                "node_type": chosen.get('node_type', 'ollama'),
+                "node": chosen,
+            }
+    except Exception:
+        pass
+    return {"base_url": _get_ollama_url().rstrip("/"), "node_type": "ollama", "node": None}
+
+
+async def _fetch_mapping_meta(client: httpx.AsyncClient, mapping: Any, target: Dict[str, Any]) -> Dict[str, Any]:
+    """Ask the target node about one mapped model.
+
+    Returns ``{"provider", "capabilities"}`` for Ollama (``/api/show``) or
+    ``{"provider", "context_length"}`` for OpenAI-compatible nodes
+    (``/v1/models``; ``context_length`` is None when the node does not report
+    it). Raises ``httpx.HTTPStatusError`` when the node answers with an error
+    status and a transport error when it does not answer at all.
+    """
+    base_url = target["base_url"]
+    if is_openai_compatible(target["node_type"]):
+        node = target["node"] or {}
+        headers = upstream_auth_headers(node.get('api_key'), node.get('headers'))
+        models_url = compose_upstream_url(base_url, "/v1/models", target["node_type"])
+        response = await client.get(models_url, headers=headers, timeout=15)
+        response.raise_for_status()
+        max_model_len = None
+        for m in response.json().get("data", []):
+            if m.get("id") in (mapping.real_name, mapping.display_name):
+                max_model_len = m.get("max_model_len")
+                break
+        return {"provider": "vLLM", "context_length": max_model_len}
+
+    response = await client.post(f"{base_url}/api/show", json={"name": mapping.real_name})
+    response.raise_for_status()
+    return {"provider": "Ollama", "capabilities": response.json().get("capabilities", [])}
+
+
 @router.post("/sync-capabilities", response_model=SyncCapabilitiesResponse)
 async def sync_all_capabilities(admin: str = Depends(verify_admin)):
     """
-    Tum mapped modellerin capabilities'ini Ollama'dan cekerek DB'ye yaz.
+    Pull the capabilities / context length of every mapped model from its node
+    and store them on the mapping.
 
-    Her model icin, modelin bulundugu node'a /api/show cagriliir.
-    Eger model hicbir node'da bulunamazsa, default node'a fallback edilir.
+    Each model is asked from a node that lists it (``/api/show`` on Ollama,
+    ``/v1/models`` on OpenAI-compatible nodes); a model no node lists is asked
+    from the default Ollama URL.
 
-    vLLM node'lari atlanir (vLLM'de /api/show karsiligi yok).
+    The calls run concurrently. A node that fails to answer
+    ``_META_SYNC_NODE_GIVE_UP`` times in a row is given up on and its remaining
+    models are reported as ``skipped``. An HTTP error status counts against
+    the model, not the node.
     """
     from app.repositories.model_mapping_repository import ModelMappingRepository
-    from app.node_manager import node_manager
     from app.database import async_session_maker
 
     results = []
@@ -811,116 +885,82 @@ async def sync_all_capabilities(admin: str = Depends(verify_admin)):
         repo = ModelMappingRepository(session)
         mappings = await repo.list_all()
 
-        async with httpx.AsyncClient(timeout=15) as client:
-            for mapping in mappings:
+        # Node lookups share the session, so they run one after another; only
+        # the upstream calls below are concurrent.
+        targets = [await _sync_target_for(mapping, session) for mapping in mappings]
+
+        consecutive_failures: Dict[str, int] = defaultdict(int)
+        gate = asyncio.Semaphore(_META_SYNC_CONCURRENCY)
+
+        async def fetch(client: httpx.AsyncClient, mapping: Any, target: Dict[str, Any]) -> Dict[str, Any]:
+            base_url = target["base_url"]
+
+            def given_up() -> bool:
+                return consecutive_failures[base_url] >= _META_SYNC_NODE_GIVE_UP
+
+            if given_up():
+                return {"status": "skipped", "error": f"node {base_url} is not responding"}
+            async with gate:
+                if given_up():  # it may have been given up on while this call was queued
+                    return {"status": "skipped", "error": f"node {base_url} is not responding"}
                 try:
-                    # Find which node has this model
-                    show_url = None
-                    selected_node_type = 'ollama'
-                    selected_node = None
-                    try:
-                        nodes = await node_manager.get_nodes_for_model(mapping.real_name, session)
-                        if nodes:
-                            # Prefer Ollama nodes for sync, fallback to vLLM
-                            ollama_nodes = [n for n in nodes if n.get('node_type') == 'ollama']
-                            vllm_nodes = [n for n in nodes if n.get('node_type') == 'vllm']
-                            chosen = ollama_nodes[0] if ollama_nodes else (vllm_nodes[0] if vllm_nodes else nodes[0])
-                            show_url = chosen["base_url"].rstrip("/")
-                            selected_node_type = chosen.get('node_type', 'ollama')
-                            selected_node = chosen
-                        else:
-                            # Fallback: try display name
-                            nodes = await node_manager.get_nodes_for_model(mapping.display_name, session)
-                            if nodes:
-                                ollama_nodes = [n for n in nodes if n.get('node_type') == 'ollama']
-                                vllm_nodes = [n for n in nodes if n.get('node_type') == 'vllm']
-                                chosen = ollama_nodes[0] if ollama_nodes else (vllm_nodes[0] if vllm_nodes else nodes[0])
-                                show_url = chosen["base_url"].rstrip("/")
-                                selected_node_type = chosen.get('node_type', 'ollama')
-                                selected_node = chosen
-                    except Exception:
-                        pass
+                    meta = await _fetch_mapping_meta(client, mapping, target)
+                except httpx.HTTPStatusError as e:
+                    # The node answered: retired model, broken file... Its other
+                    # models are fine, so this does not count against the node.
+                    consecutive_failures[base_url] = 0
+                    return {"status": "failed", "error": str(e)}
+                except Exception as e:  # noqa: BLE001 — one model never fails the whole sync
+                    consecutive_failures[base_url] += 1
+                    return {"status": "failed", "error": str(e)}
+            consecutive_failures[base_url] = 0
+            return {"status": "synced", **meta}
 
-                    if not show_url:
-                        show_url = _get_ollama_url().rstrip("/")
+        async with httpx.AsyncClient(timeout=15) as client:
+            outcomes = await asyncio.gather(*(
+                fetch(client, mapping, target) for mapping, target in zip(mappings, targets)
+            ))
 
-                    if selected_node_type == 'vllm':
-                        # vLLM: /v1/models'den max_model_len cek
-                        api_key = selected_node.get('api_key') if selected_node else None
-                        headers = {}
-                        if api_key:
-                            headers["Authorization"] = f"Bearer {api_key}"
-                        vllm_response = await client.get(
-                            f"{show_url}/v1/models",
-                            headers=headers,
-                            timeout=15
-                        )
-                        vllm_response.raise_for_status()
-                        vllm_data = vllm_response.json()
-                        models_list = vllm_data.get("data", [])
-
-                        max_model_len = None
-                        for m in models_list:
-                            if m.get("id") == mapping.real_name or m.get("id") == mapping.display_name:
-                                max_model_len = m.get("max_model_len")
-                                break
-
-                        if max_model_len:
-                            mapping.context_length = max_model_len
-
-                        results.append({
-                            "display_name": mapping.display_name,
-                            "real_name": mapping.real_name,
-                            "capabilities": mapping.capabilities,
-                            "context_length": mapping.context_length,
-                            "status": "synced",
-                            "provider": "vLLM"
-                        })
-                        synced += 1
-                        logger.info(f"vLLM meta synced: {mapping.display_name} -> ctx={max_model_len}")
-                        continue
-
-                    response = await client.post(
-                        f"{show_url}/api/show",
-                        json={"name": mapping.real_name}
-                    )
-                    response.raise_for_status()
-                    data = response.json()
-
-                    capabilities = data.get("capabilities", [])
-
-                    # DB'ye kaydet
-                    mapping.capabilities = capabilities
-
-                    results.append({
-                        "display_name": mapping.display_name,
-                        "real_name": mapping.real_name,
-                        "capabilities": capabilities,
-                        "status": "synced",
-                        "provider": "Ollama"
-                    })
-                    synced += 1
-                    logger.info(f"Capabilities synced: {mapping.display_name} -> {capabilities}")
-
-                except Exception as e:
-                    results.append({
-                        "display_name": mapping.display_name,
-                        "real_name": mapping.real_name,
-                        "capabilities": mapping.capabilities,  # Mevcut degeri koru
-                        "status": "failed",
-                        "error": str(e)
-                    })
+        for mapping, outcome in zip(mappings, outcomes):
+            row = {"display_name": mapping.display_name, "real_name": mapping.real_name}
+            if outcome["status"] == "synced":
+                if "capabilities" in outcome:
+                    mapping.capabilities = outcome["capabilities"]
+                if outcome.get("context_length"):
+                    mapping.context_length = outcome["context_length"]
+                row.update(
+                    capabilities=mapping.capabilities,
+                    context_length=mapping.context_length,
+                    status="synced",
+                    provider=outcome["provider"],
+                )
+                synced += 1
+                logger.info(
+                    f"Model meta synced ({outcome['provider']}): {mapping.display_name} -> "
+                    f"capabilities={mapping.capabilities}, ctx={mapping.context_length}"
+                )
+            else:
+                # Keep whatever is stored.
+                row.update(capabilities=mapping.capabilities, status=outcome["status"], error=outcome["error"])
+                if outcome["status"] == "skipped":
+                    skipped += 1
+                else:
                     failed += 1
-                    logger.warning(f"Capabilities sync failed: {mapping.display_name} - {e}")
+                    logger.warning(f"Capabilities sync failed: {mapping.display_name} - {outcome['error']}")
+            results.append(row)
+
+        if skipped:
+            logger.warning(f"Capabilities sync: skipped {skipped} model(s) on node(s) that stopped responding")
 
         await session.commit()
 
-    # Cache'i yenile
+    # Refresh the in-memory mappings
     await model_mapper.reload()
 
     return SyncCapabilitiesResponse(
         synced=synced,
         failed=failed,
+        skipped=skipped,
         results=results
     )
 
@@ -945,22 +985,29 @@ async def sync_vllm_meta(admin: str = Depends(verify_admin)):
         node_repo = NodeRepository(session)
         model_repo = NodeModelRepository(session)
 
-        # Get all active vLLM nodes
-        vllm_nodes = await node_repo.get_nodes_with_models()
-        vllm_nodes = [n for n in vllm_nodes if n.get('node_type') == 'vllm']
+        # All OpenAI-compatible nodes, with the secrets they actually use
+        # (a node that points at a vault credential has no key on its row).
+        vllm_nodes = []
+        for node in await node_repo.list_all():
+            if not is_openai_compatible(node.node_type):
+                continue
+            try:
+                routed = routing_node_dict(node)
+            except CredentialUnavailable as exc:
+                failed += 1
+                results.append({"node": node.name, "status": "failed", "error": str(exc)})
+                continue
+            vllm_nodes.append({**routed, "id": node.id, "name": node.name})
 
         async with httpx.AsyncClient(timeout=15) as client:
             for node_info in vllm_nodes:
                 node_id = node_info['id']
                 base_url = node_info['base_url'].rstrip('/')
-                api_key = node_info.get('api_key')
-                headers = {}
-                if api_key:
-                    headers["Authorization"] = f"Bearer {api_key}"
+                headers = upstream_auth_headers(node_info.get('api_key'), node_info.get('headers'))
 
                 try:
                     response = await client.get(
-                        f"{base_url}/v1/models",
+                        compose_upstream_url(base_url, "/v1/models", node_info.get('node_type') or 'vllm'),
                         headers=headers,
                         timeout=15
                     )
@@ -1012,6 +1059,77 @@ async def sync_vllm_meta(admin: str = Depends(verify_admin)):
         failed=failed,
         results=results
     )
+
+
+# =============================================================================
+# Model metadata set by hand (works for models without a mapping)
+# =============================================================================
+
+@router.patch("/{model_name:path}/metadata", response_model=ModelMetadataResponse)
+async def update_model_metadata(
+    model_name: str,
+    payload: ModelMetadataUpdateRequest,
+    admin: str = Depends(verify_admin),
+):
+    """Set a model's context length / capabilities by hand.
+
+    No mapping is needed: the values are written to the model's
+    ``node_models`` rows, so this works for every discovered model. A model
+    hosted on several nodes is updated on all of them.
+
+    Writing a value LOCKS the rows: the next sync does not replace it with
+    what the provider reports. That is the only way to describe models of
+    providers that publish no context window. ``locked: false`` unlocks the
+    rows and returns the model to automatic sync.
+
+    Args:
+        model_name: The real model name, as the node lists it.
+        payload: The fields to change; a field that is not sent is left alone.
+
+    Raises:
+        HTTPException: 400 when nothing was sent, 404 when no node lists the model.
+    """
+    from sqlalchemy import select as _select
+
+    from app.database import async_session_maker
+    from app.models_db import NodeModel
+
+    fields = payload.model_dump(exclude_unset=True)
+    if not fields:
+        raise HTTPException(status_code=400, detail="No fields to update")
+
+    async with async_session_maker() as session:
+        rows = (await session.execute(
+            _select(NodeModel).where(NodeModel.model_name == model_name).order_by(NodeModel.id)
+        )).scalars().all()
+        if not rows:
+            raise HTTPException(status_code=404, detail=f"Model not found on any node: {model_name}")
+
+        sets_a_value = fields.get("context_length") is not None or fields.get("capabilities") is not None
+        for row in rows:
+            if "context_length" in fields:
+                row.context_length = fields["context_length"]
+            if "capabilities" in fields:
+                row.capabilities = fields["capabilities"]
+            if "locked" in fields:
+                row.metadata_locked = bool(fields["locked"])
+            elif sets_a_value:
+                # A value typed in without saying anything about the lock:
+                # lock it, or the next sync would quietly take it back.
+                row.metadata_locked = True
+        await session.commit()
+        first = rows[0]
+        result = ModelMetadataResponse(
+            name=model_name,
+            updated_rows=len(rows),
+            context_length=first.context_length,
+            capabilities=list(first.capabilities) if first.capabilities else None,
+            metadata_locked=bool(first.metadata_locked),
+        )
+
+    # Requests read these values from memory; make the change visible now.
+    await model_mapper.reload_node_metadata()
+    return result
 
 
 # =============================================================================

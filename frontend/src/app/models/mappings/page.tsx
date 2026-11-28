@@ -62,6 +62,7 @@ function MappingForm({
             <div>
                 <label className="text-sm text-muted-foreground">Display Name</label>
                 <Input value={form.display_name} onChange={(e) => setForm({ ...form, display_name: e.target.value })} placeholder="qwen3.5:latest" />
+                <p className="text-xs text-muted-foreground mt-1">The same display name can be mapped again to another real name, as long as the two mappings are on different nodes.</p>
             </div>
             <div>
                 <label className="text-sm text-muted-foreground">Real Name (Ollama / vLLM)</label>
@@ -69,7 +70,7 @@ function MappingForm({
             </div>
             <div>
                 <label className="text-sm text-muted-foreground mb-2 block">Nodes (optional)</label>
-                <p className="text-xs text-muted-foreground mb-2">If none are selected, the mapping applies to all nodes. You may select multiple nodes.</p>
+                <p className="text-xs text-muted-foreground mb-2">If none are selected, the mapping applies to all nodes. You may select multiple nodes. A display name can have one such all-nodes mapping; its other mappings must be pinned to nodes.</p>
                 <div className="max-h-40 overflow-y-auto rounded-md border p-2 space-y-2">
                     {nodes.length === 0 ? (
                         <span className="text-xs text-muted-foreground">No nodes</span>
@@ -182,7 +183,8 @@ function EditMappingDialog({ mapping, nodes }: { mapping: ModelMapping; nodes: {
     const queryClient = useQueryClient();
 
     const mutation = useMutation({
-        mutationFn: (data: CreateModelMapping) => modelMappingsApi.update(mapping.display_name, data),
+        mutationFn: (data: CreateModelMapping) =>
+            modelMappingsApi.update(mapping.display_name, { ...data, old_real_name: mapping.real_name }),
         onSuccess: () => {
             queryClient.invalidateQueries({ queryKey: ['model-mappings'] });
             toast.success('Mapping updated');
@@ -364,7 +366,7 @@ export default function ModelMappingsPage() {
                         </TableHeader>
                         <TableBody>
                             {filtered.map((m) => (
-                                <TableRow key={m.display_name}>
+                                <TableRow key={`${m.display_name}\u2192${m.real_name}`}>
                                     <TableCell className="font-medium">{m.display_name}</TableCell>
                                     <TableCell className="font-mono text-xs text-muted-foreground">{m.real_name}</TableCell>
                                     <TableCell>
@@ -416,12 +418,12 @@ export default function ModelMappingsPage() {
                                                 <DialogContent>
                                                     <DialogHeader><DialogTitle>Delete Mapping</DialogTitle></DialogHeader>
                                                     <p className="text-sm text-muted-foreground py-4">
-                                                        Are you sure you want to delete mapping <strong>{m.display_name}</strong>?
+                                                        Are you sure you want to delete mapping <strong>{m.display_name}</strong> → <span className="font-mono">{m.real_name}</span>?
                                                     </p>
                                                     <DialogFooter>
                                                         <DialogClose asChild><Button variant="ghost">Cancel</Button></DialogClose>
                                                         <DialogClose asChild>
-                                                            <Button variant="destructive" onClick={() => deleteMutation.mutate(m.display_name)}>Delete</Button>
+                                                            <Button variant="destructive" onClick={() => deleteMutation.mutate({ displayName: m.display_name, realName: m.real_name })}>Delete</Button>
                                                         </DialogClose>
                                                     </DialogFooter>
                                                 </DialogContent>

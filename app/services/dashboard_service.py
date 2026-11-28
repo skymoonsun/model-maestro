@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session_maker
 from app.models_db import User, UserActivityLog, ModelMapping, UserLimit
+from app.services import request_trace
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +81,12 @@ class DashboardService:
         today_result = await session.execute(
             select(
                 func.count(UserActivityLog.id).label("total"),
-                func.sum(case((UserActivityLog.status_code >= 200, 1), else_=0)).label("success"),
+                func.sum(
+                    case(
+                        (and_(UserActivityLog.status_code >= 200, UserActivityLog.status_code < 400), 1),
+                        else_=0,
+                    )
+                ).label("success"),
                 func.sum(case((UserActivityLog.status_code >= 400, 1), else_=0)).label("errors"),
                 func.avg(UserActivityLog.duration_ms).label("avg_duration")
             ).where(UserActivityLog.created_at >= today_start)
@@ -199,7 +205,11 @@ class DashboardService:
                 func.count(UserActivityLog.id).label("requests"),
                 func.sum(UserActivityLog.total_tokens).label("tokens")
             ).where(
-                UserActivityLog.created_at >= month_start
+                UserActivityLog.created_at >= month_start,
+                # Skip non-model rows: failed admin/API requests used to be
+                # logged with model "unknown" and must stay out of the stats.
+                UserActivityLog.model_name.isnot(None),
+                UserActivityLog.model_name != "unknown",
             ).group_by(
                 UserActivityLog.model_name
             ).order_by(
@@ -357,7 +367,9 @@ class DashboardService:
                     UserActivityLog.model_name,
                     func.count(UserActivityLog.id).label("requests")
                 ).where(
-                    UserActivityLog.created_at >= start_date
+                    UserActivityLog.created_at >= start_date,
+                    UserActivityLog.model_name.isnot(None),
+                    UserActivityLog.model_name != "unknown",
                 ).group_by(
                     UserActivityLog.model_name
                 ).order_by(
@@ -441,6 +453,16 @@ class DashboardService:
                     "status_code": log.status_code,
                     "duration_ms": log.duration_ms,
                     "error_message": log.error_message,
+                    "model_group": log.model_group,
+                    "node_id": log.node_id,
+                    "node_name": getattr(log, '_node_name', None),
+                    "cached_tokens": log.cached_tokens,
+                    "cost_usd": float(log.cost_usd) if log.cost_usd is not None else None,
+                    "billing_mode": log.billing_mode,
+                    "cache_status": log.cache_status,
+                    "trace_id": log.trace_id,
+                    "trace_url": request_trace.trace_url(log.trace_id),
+                    "cost_saved_usd": float(log.cost_saved_usd) if log.cost_saved_usd is not None else None,
                     "created_at": log.created_at.isoformat() if log.created_at else None
                 })
 

@@ -13,7 +13,7 @@ export default function ModelsPage() {
             <Tabs defaultValue="ollama" className="space-y-4">
                 <TabsList>
                     <TabsTrigger value="ollama">Ollama Models</TabsTrigger>
-                    <TabsTrigger value="vllm">vLLM Models</TabsTrigger>
+                    <TabsTrigger value="vllm">vLLM / OpenAI API Models</TabsTrigger>
                     <TabsTrigger value="antigravity">Antigravity Models</TabsTrigger>
                     <TabsTrigger value="bedrock">Bedrock Models</TabsTrigger>
                     <TabsTrigger value="cursor">Cursor Models</TabsTrigger>

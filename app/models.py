@@ -1,7 +1,7 @@
 """Pydantic models for the application"""
 
-from typing import Optional, Any, Dict, List
-from pydantic import BaseModel, model_validator
+from typing import Optional, Any, Dict, List, Literal
+from pydantic import BaseModel, Field, model_validator
 
 
 class User(BaseModel):
@@ -165,6 +165,9 @@ class CreateMappingRequest(BaseModel):
     """Create or update model mapping request"""
     display_name: str
     real_name: str
+    # On update only: the real name the mapping HAS, to tell it apart from the
+    # display name's other mappings. Not needed when there is just one.
+    old_real_name: Optional[str] = None
     node_ids: Optional[List[int]] = None  # empty / omitted = global (all nodes)
     node_id: Optional[int] = None  # deprecated: use node_ids
     context_length: Optional[str] = None  # Human-friendly format: "198K", "128K", "1M", "32768"
@@ -184,6 +187,18 @@ class UserResponse(BaseModel):
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     is_active: bool = True
+    role: str = "user"  # "admin" may use /admin/*
+    has_password: bool = False  # can sign in with a password
+
+
+class UserUpdateRequest(BaseModel):
+    """Change an account: its role and/or whether it is active."""
+    role: Optional[Literal["user", "admin"]] = None
+    is_active: Optional[bool] = None
+
+
+class SetPasswordRequest(BaseModel):
+    password: str = Field(min_length=8, max_length=256)
 
 
 class UserWithModelsResponse(BaseModel):
@@ -193,6 +208,8 @@ class UserWithModelsResponse(BaseModel):
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     is_active: bool = True
+    role: str = "user"
+    has_password: bool = False
     has_all_models: bool = False
     models: List[str] = []
 
@@ -238,7 +255,7 @@ class ModelMappingResponse(BaseModel):
     node_types: Optional[List[str]] = None
     node_id: Optional[int] = None  # ilk node (geriye dönük uyumluluk)
     node_name: Optional[str] = None
-    node_type: Optional[str] = None  # 'ollama' | 'vllm'
+    node_type: Optional[str] = None  # 'ollama' | 'vllm' | 'openai'
     context_length: Optional[int] = None  # Token cinsinden (e.g., 202752)
     context_length_display: Optional[str] = None  # İnsan-dostu format (e.g., "198K")
     capabilities: Optional[List[str]] = None  # ["completion", "tools", "thinking", "vision"]
@@ -279,6 +296,7 @@ class SystemConfigResponse(BaseModel):
     search: Dict[str, Any] = {}
     tunnel: Dict[str, Any] = {}
     claude: Dict[str, Any] = {}
+    cache: Dict[str, Any] = {}
     ollama_unsupported_params: List[str] = []
 
 class UpdateSystemConfigRequest(BaseModel):
@@ -289,6 +307,7 @@ class UpdateSystemConfigRequest(BaseModel):
     tunnel: Optional[Dict[str, Any]] = None
     search: Optional[Dict[str, Any]] = None
     claude: Optional[Dict[str, Any]] = None
+    cache: Optional[Dict[str, Any]] = None
     ollama_unsupported_params: Optional[List[str]] = None
 
 # --- Model Config ---
@@ -394,6 +413,16 @@ class RequestLogItem(BaseModel):
     status_code: Optional[int] = None
     duration_ms: Optional[int] = None
     error_message: Optional[str] = None
+    model_group: Optional[str] = None  # the group the request was addressed to
+    node_id: Optional[int] = None  # the node that served it
+    node_name: Optional[str] = None
+    cached_tokens: Optional[int] = None
+    cost_usd: Optional[float] = None  # null = the model has no price
+    billing_mode: Optional[str] = None  # usage | flat | local
+    cache_status: Optional[str] = None  # "hit" = answered from the response cache
+    cost_saved_usd: Optional[float] = None
+    trace_id: Optional[str] = None  # the request's exported trace, when tracing is on
+    trace_url: Optional[str] = None  # a link to it, when TRACE_URL_TEMPLATE is set
     created_at: Optional[str] = None
 
 class RequestLogResponse(BaseModel):
@@ -484,6 +513,8 @@ class SyncCapabilitiesResponse(BaseModel):
     """Response from capabilities sync"""
     synced: int
     failed: int
+    # Models not asked because their node stopped responding during the sync.
+    skipped: int = 0
     results: List[Dict[str, Any]]
 
 
@@ -530,6 +561,8 @@ class OllamaNodeCreate(BaseModel):
     bedrock_auth_mode: Optional[str] = None  # 'iam' | 'api_key'
     scoped_models: Optional[bool] = False
     auto_cookie_refresh: Optional[bool] = False
+    service_key: Optional[str] = None  # AI-service catalog key (app/ai_services.py)
+    credential_id: Optional[int] = None  # Vault credential; on update 0 detaches it
 
 
 class OllamaNodeUpdate(BaseModel):
@@ -554,6 +587,70 @@ class OllamaNodeUpdate(BaseModel):
     bedrock_auth_mode: Optional[str] = None
     scoped_models: Optional[bool] = False
     auto_cookie_refresh: Optional[bool] = False
+    service_key: Optional[str] = None  # AI-service catalog key (app/ai_services.py)
+    credential_id: Optional[int] = None  # Vault credential; on update 0 detaches it
+
+
+class ModelMetadataUpdateRequest(BaseModel):
+    """Set a model's context length / capabilities by hand.
+
+    A field that is not sent is left alone. Sending ``context_length`` or
+    ``capabilities`` locks the model's rows, so a later sync does not put the
+    provider's value back; ``locked: false`` unlocks them again.
+    """
+    context_length: Optional[int] = Field(None, gt=0)
+    capabilities: Optional[List[str]] = None
+    locked: Optional[bool] = None
+
+
+class ModelMetadataResponse(BaseModel):
+    """A model's metadata after it was set by hand."""
+    name: str
+    updated_rows: int
+    context_length: Optional[int] = None
+    capabilities: Optional[List[str]] = None
+    metadata_locked: bool = False
+
+
+class CredentialCreate(BaseModel):
+    """Create a reusable provider credential."""
+    name: str
+    slug: str
+    description: Optional[str] = None
+    service_key: str
+    secret: Dict[str, str] = Field(default_factory=dict)
+
+
+class CredentialUpdate(BaseModel):
+    """Update a credential. ``secret`` is a partial patch: only the given fields change."""
+    name: Optional[str] = None
+    description: Optional[str] = None
+    is_active: Optional[bool] = None
+    secret: Optional[Dict[str, str]] = None
+
+
+class CredentialNodeHealth(BaseModel):
+    """Health of one node that uses a credential, checked after its secret changed."""
+    node_id: int
+    node_name: str
+    health_status: str
+    error: Optional[str] = None
+
+
+class CredentialResponse(BaseModel):
+    """A credential as the admin API shows it. Secret values are never included."""
+    id: int
+    name: str
+    slug: str
+    description: Optional[str] = None
+    service_key: str
+    has_secret_fields: Dict[str, bool]  # field name -> whether a value is stored
+    readable: bool = True  # False when the stored secret cannot be decrypted with the current key
+    is_active: bool
+    node_count: int
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    node_health: Optional[List[CredentialNodeHealth]] = None
 
 
 class OllamaNodeResponse(BaseModel):
@@ -563,6 +660,9 @@ class OllamaNodeResponse(BaseModel):
     base_url: str
     api_key: Optional[str] = None
     api_key_set: bool = False
+    aws_secret_key_set: bool = False
+    aws_session_token_set: bool = False
+    oauth_tokens_set: bool = False
     priority: int = 0
     weight: int = 100
     is_active: bool = True
@@ -583,6 +683,8 @@ class OllamaNodeResponse(BaseModel):
     bedrock_auth_mode: Optional[str] = None
     scoped_models: bool = False
     auto_cookie_refresh: bool = False
+    service_key: Optional[str] = None
+    credential_id: Optional[int] = None
 
 
 class NodeModelInfo(BaseModel):
@@ -600,6 +702,9 @@ class OllamaNodeDetailResponse(BaseModel):
     base_url: str
     api_key: Optional[str] = None
     api_key_set: bool = False
+    aws_secret_key_set: bool = False
+    aws_session_token_set: bool = False
+    oauth_tokens_set: bool = False
     priority: int = 0
     weight: int = 100
     is_active: bool = True
@@ -620,6 +725,8 @@ class OllamaNodeDetailResponse(BaseModel):
     bedrock_auth_mode: Optional[str] = None
     scoped_models: bool = False
     auto_cookie_refresh: bool = False
+    service_key: Optional[str] = None
+    credential_id: Optional[int] = None
     model_count: int = 0
     models: List[NodeModelInfo] = []
 
@@ -858,6 +965,12 @@ class ModelGroupMemberRequest(BaseModel):
     is_fallback: bool = False
     is_fallback_413: bool = False
     is_metadata_source: bool = False
+    # Optional: this model is also the update body, and a client that does
+    # not know the flag must not reset it. None = false on create, unchanged on update.
+    is_vision_source: Optional[bool] = None
+    # Price per million tokens, used by a flow's cost-based score router.
+    # Optional for the same reason: None = unknown on create, unchanged on update.
+    cost_per_1m: Optional[float] = Field(default=None, ge=0)
     is_active: bool = True
     preferred_node_ids: Optional[List[int]] = None
     preferred_node_id: Optional[int] = None  # deprecated: use preferred_node_ids
@@ -879,6 +992,10 @@ class ModelGroupCreateRequest(BaseModel):
     priority: int = 0
     # Overrides proxy.py's DEFAULT_MAX_FAILOVER_RETRIES for this group. None/0 = use global default.
     max_failover_retries: Optional[int] = None
+    # Fail cache: a node that fails a member is skipped for that member for
+    # fail_cache_ttl seconds.
+    fail_cache_enabled: bool = False
+    fail_cache_ttl: int = Field(default=600, ge=1)
     members: Optional[List[ModelGroupMemberRequest]] = None
 
 
@@ -891,6 +1008,25 @@ class ModelGroupUpdateRequest(BaseModel):
     list_in_catalog: Optional[bool] = None
     priority: Optional[int] = None
     max_failover_retries: Optional[int] = None
+    fail_cache_enabled: Optional[bool] = None
+    fail_cache_ttl: Optional[int] = Field(default=None, ge=1)
+    # The graph of the 'flow' strategy (app/flow_schema.py). Left out =
+    # unchanged; an explicit null removes it.
+    flow_config: Optional[Dict[str, Any]] = None
+    # The 'auto' strategy (app/auto_model.py). Same rule for all three:
+    # left out = unchanged, explicit null = removed.
+    auto_rules: Optional[List[Dict[str, Any]]] = None
+    auto_max_input_tokens: Optional[int] = Field(default=None, ge=1)
+    auto_daily_request_cap: Optional[int] = Field(default=None, ge=1)
+    # Content / semantic routers of the flow (app/content_routing.py): the
+    # categories, [{"name", "description"}], and the classifier model. Same
+    # rule again: left out = unchanged, explicit null = removed.
+    content_categories: Optional[List[Dict[str, Any]]] = None
+    router_model: Optional[str] = Field(default=None, max_length=255)
+    # Response cache (app/response_cache.py): whether requests to this group
+    # are cached, and whether users share answers ("global") or not ("isolated").
+    cache_enabled: Optional[bool] = None
+    cache_scope: Optional[Literal["isolated", "global"]] = None
 
 
 class ModelGroupMemberResponse(BaseModel):
@@ -903,6 +1039,8 @@ class ModelGroupMemberResponse(BaseModel):
     is_fallback: bool = False
     is_fallback_413: bool = False
     is_metadata_source: bool = False
+    is_vision_source: bool = False
+    cost_per_1m: Optional[float] = None
     is_active: bool = True
     preferred_node_ids: List[int] = []
 
@@ -917,6 +1055,8 @@ class ModelGroupResponse(BaseModel):
     list_in_catalog: bool = False
     priority: int = 0
     max_failover_retries: Optional[int] = None
+    fail_cache_enabled: bool = False
+    fail_cache_ttl: int = 600
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
@@ -931,6 +1071,16 @@ class ModelGroupDetailResponse(BaseModel):
     list_in_catalog: bool = False
     priority: int = 0
     max_failover_retries: Optional[int] = None
+    fail_cache_enabled: bool = False
+    fail_cache_ttl: int = 600
+    flow_config: Optional[Dict[str, Any]] = None
+    auto_rules: Optional[List[Dict[str, Any]]] = None
+    auto_max_input_tokens: Optional[int] = None
+    auto_daily_request_cap: Optional[int] = None
+    content_categories: Optional[List[Dict[str, Any]]] = None
+    router_model: Optional[str] = None
+    cache_enabled: bool = False
+    cache_scope: str = "isolated"
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     members: List[ModelGroupMemberResponse] = []

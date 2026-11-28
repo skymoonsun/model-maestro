@@ -392,20 +392,89 @@ async def ensure_fresh_token(oauth_tokens: Dict[str, Any], client_id: str = "", 
             client_id = global_mgr.client_id
             client_secret = global_mgr.client_secret
 
+    # The global manager is process-local (created at app startup only).
+    # Background tasks and worker processes fall back to the same settings the
+    # manager is built from, so automatic refresh works wherever it is needed.
+    if not client_id or not client_secret:
+        try:
+            from app.config import get_settings
+            settings = get_settings()
+            client_id = client_id or settings.google_client_id
+            client_secret = client_secret or settings.google_client_secret
+        except Exception:  # noqa: BLE001 — the error below explains what is missing
+            pass
+
     if not client_id or not client_secret:
         raise Exception("Google OAuth client_id/client_secret not configured for token refresh")
 
     manager = GoogleOAuthManager(client_id, client_secret, "")
     new_tokens = await manager.refresh_access_token(refresh_token)
 
-    # Update the token dict in-place (caller should persist to DB)
+    # Update the token dict in-place
     oauth_tokens["access_token"] = new_tokens["access_token"]
     oauth_tokens["expires_in"] = new_tokens["expires_in"]
     oauth_tokens["obtained_at"] = new_tokens["obtained_at"]
     if new_tokens.get("scope"):
         oauth_tokens["scope"] = new_tokens["scope"]
 
+    # ...and write it back where it is stored. Updating only the in-memory dict
+    # left the stored token expired forever: every request refreshed again.
+    await _persist_refreshed_tokens(refresh_token, oauth_tokens)
+
     return new_tokens["access_token"]
+
+
+async def _persist_refreshed_tokens(refresh_token: str, tokens: Dict[str, Any]) -> None:
+    """Write refreshed tokens back to wherever they are stored.
+
+    That is a vault credential (encrypted) when the Antigravity node uses
+    one, otherwise the node's own row. The owner is found by its
+    ``refresh_token`` rather than by id: ``ensure_fresh_token`` is called from
+    proxy, health-check and discovery paths that do not carry the node's
+    identity, and the refresh token already identifies the Google account
+    uniquely.
+
+    Never raises: persistence is an optimisation and must not fail a request.
+
+    Args:
+        refresh_token: The refresh token that was used for the refresh.
+        tokens: The updated token dict.
+    """
+    if not refresh_token:
+        return
+    try:
+        from sqlalchemy import select
+
+        from app.crypto import SecretDecryptionError, decrypt_secret, encrypt_secret
+        from app.database import async_session_maker
+        from app.models_db import Credential, OllamaNode
+
+        async with async_session_maker() as session:
+            credentials = (await session.execute(
+                select(Credential).where(Credential.service_key == "antigravity")
+            )).scalars().all()
+            for credential in credentials:
+                try:
+                    secret = decrypt_secret(credential.secret_encrypted)
+                except SecretDecryptionError:
+                    continue
+                if (secret.get("oauth_tokens") or {}).get("refresh_token") != refresh_token:
+                    continue
+                secret["oauth_tokens"] = dict(tokens)
+                credential.secret_encrypted = encrypt_secret(secret)
+                await session.commit()
+                return
+
+            nodes = (await session.execute(
+                select(OllamaNode).where(OllamaNode.node_type == "antigravity")
+            )).scalars().all()
+            for node in nodes:
+                if (node.oauth_tokens or {}).get("refresh_token") == refresh_token:
+                    node.oauth_tokens = dict(tokens)
+                    await session.commit()
+                    return
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[GoogleAuth] refreshed token could not be persisted: {e}")
 
 
 # =============================================================================

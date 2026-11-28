@@ -1,6 +1,6 @@
 """SQLAlchemy database models"""
 
-from sqlalchemy import Column, Integer, String, Text, Boolean, ForeignKey, DateTime, UniqueConstraint, Numeric, BigInteger, Table
+from sqlalchemy import Column, Integer, String, Text, Boolean, ForeignKey, DateTime, UniqueConstraint, Numeric, BigInteger, Table, Float
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -11,7 +11,7 @@ model_group_member_nodes = Table(
     "model_group_member_nodes",
     Base.metadata,
     Column("member_id", Integer, ForeignKey("model_group_members.id", ondelete="CASCADE"), primary_key=True),
-    Column("node_id", Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), primary_key=True),
+    Column("node_id", Integer, ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True),
     # Per-member node priority (higher = preferred). 0 = unset → fall back to the
     # node's own global priority. When the user orders preferred nodes (drag-sort),
     # these become distinct positive values and override the global node priority
@@ -23,7 +23,7 @@ model_mapping_nodes = Table(
     "model_mapping_nodes",
     Base.metadata,
     Column("mapping_id", Integer, ForeignKey("model_mappings.id", ondelete="CASCADE"), primary_key=True),
-    Column("node_id", Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), primary_key=True),
+    Column("node_id", Integer, ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True),
 )
 
 
@@ -37,6 +37,13 @@ class User(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
     is_active = Column(Boolean, default=True, nullable=False)
+    # "admin" may use /admin/*; everyone else is "user". The API key above
+    # opens the model endpoints for either.
+    role = Column(String(20), nullable=False, default="user", server_default="user")
+    # Sign-in password (app/passwords.py); NULL = the account has none.
+    hashed_password = Column(Text, nullable=True)
+    # Raised to end every sign-in session issued so far (app/sessions.py).
+    session_version = Column(Integer, nullable=False, default=0, server_default="0")
     
     # Relationships
     user_models = relationship("UserModel", back_populates="user", cascade="all, delete-orphan")
@@ -50,7 +57,7 @@ class ModelMapping(Base):
     __tablename__ = "model_mappings"
 
     id = Column(Integer, primary_key=True, index=True)
-    display_name = Column(String(255), unique=True, nullable=False, index=True)
+    display_name = Column(String(255), nullable=False, index=True)  # not unique: one row per (display_name, real_name)
     real_name = Column(String(255), nullable=False)
     context_length = Column(Integer, nullable=True)  # Context window size in tokens (e.g., 131072 for 128K)
     capabilities = Column(ARRAY(String), nullable=True)  # ["completion", "tools", "thinking", "vision"]
@@ -58,6 +65,12 @@ class ModelMapping(Base):
 
     # Relationships
     nodes = relationship("OllamaNode", secondary=model_mapping_nodes)
+
+    # A display name may map to several real names (one per node, say), but
+    # the same pair is stored once.
+    __table_args__ = (
+        UniqueConstraint('display_name', 'real_name', name='uq_model_mappings_display_real'),
+    )
 
     def __repr__(self):
         ctx = f", ctx={self.context_length}" if self.context_length else ""
@@ -92,7 +105,7 @@ class UserNode(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    node_id = Column(Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), nullable=False)
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     # Relationships
@@ -113,7 +126,7 @@ class UserNodeModel(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    node_id = Column(Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), nullable=False)
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
     model_name = Column(String(255), nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
@@ -145,6 +158,24 @@ class UserActivityLog(Base):
     status_code = Column(Integer, nullable=True)  # HTTP status: 200, 400, 429, 500
     duration_ms = Column(Integer, nullable=True)  # Request duration in milliseconds
     error_message = Column(Text, nullable=True)  # Error message for failed requests
+    # The group the request was addressed to (model_name is the member that served it).
+    model_group = Column(String(255), nullable=True, index=True)
+    # The node that served the request; NULL when none did or it is not known.
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="SET NULL"), nullable=True, index=True)
+    # Cost (app/pricing.py), written by the background log writer. cost_usd is
+    # NULL when the model has no price; the two prices are the ones applied,
+    # kept so that a later price change does not rewrite history.
+    cached_tokens = Column(Integer, nullable=True)  # prompt tokens the provider read from its cache
+    cost_usd = Column(Numeric(16, 8), nullable=True)
+    price_input_per_1m = Column(Numeric(14, 6), nullable=True)
+    price_output_per_1m = Column(Numeric(14, 6), nullable=True)
+    billing_mode = Column(String(16), nullable=True)  # usage | flat | local | cache (a response-cache hit)
+    # Response cache (app/response_cache.py): "hit" when the answer came from
+    # the cache, with what asking a model again would have cost.
+    cache_status = Column(String(16), nullable=True, index=True)
+    cost_saved_usd = Column(Numeric(16, 8), nullable=True)
+    # Id of the request's exported trace (app/services/request_trace.py), when tracing is on.
+    trace_id = Column(String(32), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     
     # Relationships
@@ -152,6 +183,70 @@ class UserActivityLog(Base):
     
     def __repr__(self):
         return f"<UserActivityLog(user_id={self.user_id}, model='{self.model_name}', tokens={self.total_tokens})>"
+
+
+class ModelPrice(Base):
+    """What a model costs at a provider, in USD per one million tokens (app/pricing.py)."""
+    __tablename__ = "model_prices"
+    __table_args__ = (
+        UniqueConstraint("provider_key", "model_key", name="uq_model_prices_provider_model"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    # "" = a price an admin entered for the model wherever it is served.
+    provider_key = Column(String(100), nullable=False, default="", server_default="")
+    model_key = Column(String(255), nullable=False, index=True)  # lower-cased model name
+    display_name = Column(String(255), nullable=True)
+    input_per_1m = Column(Numeric(14, 6), nullable=True)
+    output_per_1m = Column(Numeric(14, 6), nullable=True)
+    cache_read_per_1m = Column(Numeric(14, 6), nullable=True)
+    cache_write_per_1m = Column(Numeric(14, 6), nullable=True)
+    billing_mode = Column(String(16), nullable=False, default="usage", server_default="usage")  # usage | flat | local
+    # "manual" = entered by an admin; anything else names the catalog it came
+    # from. A catalog sync never overwrites a manual row.
+    source = Column(String(32), nullable=False, default="manual", server_default="manual")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+
+class SearchProvider(Base):
+    """A web search provider in the gateway's pool (app/services/search_service.py)."""
+    __tablename__ = "search_providers"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(255), unique=True, nullable=False)
+    kind = Column(String(30), nullable=False)  # app/search_providers.py: ollama | searxng | brave
+    base_url = Column(String(500), nullable=True)  # empty = the kind's default address
+    api_key_encrypted = Column(Text, nullable=True)  # app/crypto.py; never returned by the API
+    priority = Column(Integer, nullable=False, default=0, server_default="0")  # higher is asked first
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+    # Quotas. The counters belong to the day / month named next to them and
+    # start over when that changes.
+    daily_cap = Column(Integer, nullable=True)
+    monthly_cap = Column(Integer, nullable=True)
+    usage_day = Column(String(10), nullable=True)  # YYYY-MM-DD (UTC)
+    usage_day_count = Column(Integer, nullable=False, default=0, server_default="0")
+    usage_month = Column(String(7), nullable=True)  # YYYY-MM (UTC)
+    usage_month_count = Column(Integer, nullable=False, default=0, server_default="0")
+    health_status = Column(String(20), nullable=False, default="unknown", server_default="unknown")
+    last_error = Column(Text, nullable=True)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+
+class ModelPriceBinding(Base):
+    """An admin's decision that a model on a node is charged at a given price."""
+    __tablename__ = "model_price_bindings"
+    __table_args__ = (
+        UniqueConstraint("node_id", "model_name", name="uq_model_price_bindings_node_model"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
+    model_name = Column(String(255), nullable=False)  # lower-cased, as it is logged
+    price_id = Column(Integer, ForeignKey("model_prices.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 class UserLimit(Base):
     """User request and token limits"""
@@ -283,9 +378,59 @@ class AuditLog(Base):
 # LOAD BALANCING - OLLAMA NODES
 # =============================================================================
 
+class RoutingTrace(Base):
+    """How one request to a flow group was routed (app/routing_trace.py).
+
+    ``path`` lists the decisions in order; ``context`` is what the flow's
+    rules saw. Rows are pruned after ``ROUTING_TRACE_RETENTION_DAYS``.
+    """
+    __tablename__ = "routing_traces"
+
+    id = Column(Integer, primary_key=True, index=True)
+    group_name = Column(String(255), nullable=False, index=True)
+    strategy = Column(String(50), nullable=False)
+    username = Column(String(255), nullable=True)
+    status_code = Column(Integer, nullable=True)
+    outcome = Column(String(20), nullable=False)  # 'ok' | 'error'
+    selected_model = Column(String(255), nullable=True)  # the last member tried
+    attempts = Column(Integer, nullable=False, default=0, server_default='0')
+    duration_ms = Column(Integer, nullable=True)
+    context = Column(JSONB, nullable=True)
+    path = Column(JSONB, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+    def __repr__(self):
+        return f"<RoutingTrace(group='{self.group_name}', outcome='{self.outcome}', model='{self.selected_model}')>"
+
+
+class Credential(Base):
+    """A reusable, encrypted provider credential that nodes can point at.
+
+    ``secret_encrypted`` holds a Fernet token of a JSON dict (app/crypto.py);
+    its fields depend on the service (app/ai_services.py). The plaintext is
+    never stored and never returned by the admin API.
+    """
+    __tablename__ = "credentials"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(255), nullable=False)
+    slug = Column(String(60), unique=True, nullable=False, index=True)
+    description = Column(Text, nullable=True)
+    service_key = Column(String(50), nullable=False, index=True)  # AI-service catalog key
+    secret_encrypted = Column(Text, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False, server_default='true')  # False = nodes using it stop serving
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+    nodes = relationship("OllamaNode", back_populates="credential")
+
+    def __repr__(self):
+        return f"<Credential(slug='{self.slug}', service='{self.service_key}')>"
+
+
 class OllamaNode(Base):
     """Ollama server node for load balancing"""
-    __tablename__ = "ollama_nodes"
+    __tablename__ = "nodes"
     
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(255), unique=True, nullable=False, index=True)  # "main-server", "backup-1"
@@ -294,7 +439,7 @@ class OllamaNode(Base):
     priority = Column(Integer, default=0)  # Higher = preferred (fallback order)
     weight = Column(Integer, default=100)  # Load balancing weight
     is_active = Column(Boolean, default=True, nullable=False)
-    node_type = Column(String(50), default='ollama', nullable=False)  # 'ollama', 'vllm', 'antigravity', 'bedrock', 'cursor'
+    node_type = Column(String(50), default='ollama', nullable=False)  # 'ollama', 'vllm', 'openai', 'antigravity', 'bedrock', 'cursor'
     warmup_enabled = Column(Boolean, default=True, nullable=False, server_default='true')  # Enable model warmup for this node
     auto_sync_enabled = Column(Boolean, default=True, nullable=False, server_default='true')  # Include in background model discovery sync
     code = Column(String(30), unique=True, nullable=True, index=True)  # Short routing code e.g. "trmix", "us-east-1"
@@ -308,6 +453,8 @@ class OllamaNode(Base):
     bedrock_auth_mode = Column(String(20), nullable=True)  # 'iam' | 'api_key'
     scoped_models = Column(Boolean, default=False, nullable=True, server_default='false')  # If True, models only accessible via node:code:model prefix
     auto_cookie_refresh = Column(Boolean, default=False, nullable=False, server_default='false')  # Auto-capture WAF challenge cookies
+    service_key = Column(String(50), nullable=True)  # AI-service catalog key (app/ai_services.py); NULL = not specified
+    credential_id = Column(Integer, ForeignKey("credentials.id"), nullable=True, index=True)  # Vault credential; NULL = secrets live on this row
     last_health_check = Column(DateTime(timezone=True), nullable=True)
     health_status = Column(String(50), default='unknown')  # 'healthy', 'unhealthy', 'unknown'
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -316,6 +463,9 @@ class OllamaNode(Base):
     # Relationships
     node_models = relationship("NodeModel", back_populates="node", cascade="all, delete-orphan")
     load_metrics = relationship("NodeLoadMetric", back_populates="node", cascade="all, delete-orphan")
+    # Loaded with every node query: resolving a node's secrets must never
+    # trigger a lazy load (which fails outside the async greenlet).
+    credential = relationship("Credential", back_populates="nodes", lazy="selectin")
     
     def __repr__(self):
         return f"<OllamaNode(name='{self.name}', url='{self.base_url}', status='{self.health_status}')>"
@@ -326,11 +476,17 @@ class NodeModel(Base):
     __tablename__ = "node_models"
     
     id = Column(Integer, primary_key=True, index=True)
-    node_id = Column(Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), nullable=False, index=True)
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False, index=True)
     model_name = Column(String(255), nullable=False, index=True)  # Real model name (glm-5:cloud)
     model_size = Column(BigInteger, nullable=True)  # Model size in bytes
     model_family = Column(String(100), nullable=True)  # "glm", "qwen", "llama"
-    model_capabilities = Column(JSONB, nullable=True)  # {"completion": true, "vision": true}
+    model_capabilities = Column(JSONB, nullable=True)  # raw details as the node listed them
+    # Normalised metadata collected at sync time (app/model_metadata.py). For a
+    # model without a mapping these are the only source of its context window
+    # and capabilities.
+    context_length = Column(Integer, nullable=True)  # tokens
+    capabilities = Column(ARRAY(String), nullable=True)  # ["completion", "tools", "vision", ...]
+    metadata_locked = Column(Boolean, default=False, nullable=False, server_default='false')  # set by hand: sync leaves it alone
     digest = Column('model_digest', String(255), nullable=True)  # Model digest/SHA (DB: model_digest)
     modified_at = Column(DateTime(timezone=True), nullable=True)  # Last modified from Ollama
     last_seen = Column(DateTime(timezone=True), server_default=func.now())  # When last detected
@@ -353,11 +509,16 @@ class NodeLoadMetric(Base):
     __tablename__ = "node_load_metrics"
     
     id = Column(Integer, primary_key=True, index=True)
-    node_id = Column(Integer, ForeignKey("ollama_nodes.id", ondelete="CASCADE"), nullable=False, index=True)
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False, index=True)
     active_requests = Column(Integer, default=0, nullable=False)
     total_requests_today = Column(Integer, default=0, nullable=False)
-    avg_response_time_ms = Column(Integer, nullable=True)  # Rolling average
+    avg_response_time_ms = Column(Integer, nullable=True)  # sum_response_time_ms // total_requests
     last_5_min_requests = Column(Integer, default=0, nullable=False)  # Rate limiting
+    # Lifetime counters, updated once per upstream attempt (record_request).
+    total_requests = Column(BigInteger, default=0, server_default="0", nullable=False)
+    sum_response_time_ms = Column(BigInteger, default=0, server_default="0", nullable=False)
+    error_count = Column(BigInteger, default=0, server_default="0", nullable=False)
+    last_request_at = Column(DateTime(timezone=True), nullable=True)
     cpu_usage = Column(Numeric(5, 2), nullable=True)  # CPU percentage
     memory_usage = Column(Numeric(5, 2), nullable=True)  # Memory percentage
     recorded_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
@@ -375,7 +536,7 @@ class ModelRoutingRule(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     model_pattern = Column(String(255), nullable=False, index=True)  # "glm-*" or "qwen3-coder:*"
-    preferred_node_id = Column(Integer, ForeignKey("ollama_nodes.id", ondelete="SET NULL"), nullable=True)
+    preferred_node_id = Column(Integer, ForeignKey("nodes.id", ondelete="SET NULL"), nullable=True)
     fallback_node_ids = Column(ARRAY(Integer), nullable=True)  # [2, 3] - fallback order
     load_balance_strategy = Column(String(50), default='least_loaded')  # 'round_robin', 'weighted', 'least_loaded'
     is_active = Column(Boolean, default=True, nullable=False)
@@ -407,6 +568,28 @@ class ModelGroup(Base):
     # Overrides proxy.py's DEFAULT_MAX_FAILOVER_RETRIES for requests routed through
     # this group. NULL (or <=0) means "use the global default".
     max_failover_retries = Column(Integer, nullable=True)
+    # Fail cache: when enabled, a node that fails a group member with a
+    # retryable error is remembered in Redis for `fail_cache_ttl` seconds and
+    # skipped for that member meanwhile, instead of being retried per request.
+    fail_cache_enabled = Column(Boolean, default=False, nullable=False, server_default='false')
+    fail_cache_ttl = Column(Integer, default=600, nullable=False, server_default='600')  # seconds
+    # The graph used by the 'flow' strategy (app/flow_schema.py). May hold an
+    # unfinished flow while the group still uses another strategy.
+    flow_config = Column(JSONB, nullable=True)
+    # The 'auto' strategy (app/auto_model.py): ordered rules, and two limits.
+    auto_rules = Column(JSONB, nullable=True)
+    auto_max_input_tokens = Column(Integer, nullable=True)  # ceiling on one request's estimated input
+    auto_daily_request_cap = Column(Integer, nullable=True)  # requests per user per day
+    # Routing by what a request is about (content / semantic routers of the
+    # flow, app/content_routing.py): the categories a request can fall into,
+    # [{"name", "description"}], and the model that names one.
+    content_categories = Column(JSONB, nullable=True)
+    router_model = Column(String(255), nullable=True)
+    # Response cache (app/response_cache.py). The master switch is a system
+    # setting; a group takes part only when this is true. "isolated" keeps
+    # every user's answers to themselves, "global" shares them.
+    cache_enabled = Column(Boolean, nullable=True)
+    cache_scope = Column(String(16), nullable=False, default="isolated", server_default="isolated")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
@@ -430,6 +613,11 @@ class ModelGroupMember(Base):
     is_fallback = Column(Boolean, default=False, nullable=False)
     is_fallback_413 = Column(Boolean, default=False, nullable=False)  # If true: use this member as 413 fallback for the group
     is_metadata_source = Column(Boolean, default=False, nullable=False)  # If true: group's model-list entry inherits this member's metadata (details/size/context)
+    # If true: this member is chosen first for requests that carry images,
+    # before other members that are merely tagged "vision".
+    is_vision_source = Column(Boolean, default=False, nullable=False, server_default='false')
+    # Price per million tokens, for a flow's cost-based score router. NULL = unknown.
+    cost_per_1m = Column(Float, nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
 
     # Relationships
@@ -473,6 +661,11 @@ class SystemPrompt(Base):
     priority = Column(Integer, default=0, nullable=False, server_default='0')  # higher = applied earlier
     is_active = Column(Boolean, default=True, nullable=False, server_default='true')
     description = Column(Text, nullable=True)  # admin note (optional)
+    # A second filter on top of the scope match (app/services/prompt_conditions.py).
+    # NULL = the prompt always applies.
+    conditions = Column(JSONB, nullable=True)
+    # Number of the current content version; its history is in system_prompt_versions.
+    version = Column(Integer, default=1, nullable=False, server_default='1')
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
@@ -481,4 +674,35 @@ class SystemPrompt(Base):
 
     def __repr__(self):
         return f"<SystemPrompt(scope={self.scope_type}:{self.scope_value}, priority={self.priority}, active={self.is_active})>"
+
+
+class SystemPromptVersion(Base):
+    """A snapshot of a system prompt, taken every time its content changes.
+
+    The newest snapshot is always the live state, so the history can be read
+    and any earlier version restored. ``is_active`` and ``priority`` are
+    recorded for reference but changing them alone creates no version.
+    """
+    __tablename__ = "system_prompt_versions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    prompt_id = Column(Integer, ForeignKey("system_prompts.id", ondelete="CASCADE"), nullable=False, index=True)
+    version = Column(Integer, nullable=False)
+    scope_type = Column(String(20), nullable=False)
+    scope_value = Column(String(255), nullable=False)
+    prompt = Column(Text, nullable=False)
+    priority = Column(Integer, nullable=False, default=0, server_default='0')
+    description = Column(Text, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True, server_default='true')
+    conditions = Column(JSONB, nullable=True)
+    change_note = Column(String(255), nullable=True)  # "created", "restored from v3", ...
+    created_by = Column(String(255), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint('prompt_id', 'version', name='uq_system_prompt_versions_prompt_version'),
+    )
+
+    def __repr__(self):
+        return f"<SystemPromptVersion(prompt_id={self.prompt_id}, version={self.version})>"
 

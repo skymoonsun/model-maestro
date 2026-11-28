@@ -3,7 +3,9 @@ Admin endpoints for user and model management.
 Requires admin token for authentication.
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+import logging
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from typing import List, Optional
 from app.models import (
     CreateUserRequest,
@@ -19,10 +21,14 @@ from app.models import (
     AssignNodeModelRequest,
     UserNodesResponse,
     UserNodeModelsResponse,
+    UserUpdateRequest,
+    SetPasswordRequest,
 )
 from app.auth import verify_admin
 from app.user_manager import user_manager
 from app.config import model_mapper, parse_context_length, format_context_length
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin")
 
@@ -79,7 +85,9 @@ async def create_user_admin(
             token=user_data["token"],
             created_at=user_data.get("created_at"),
             updated_at=user_data.get("updated_at"),
-            is_active=user_data.get("is_active", True)
+            is_active=user_data.get("is_active", True),
+            role=user_data.get("role", "user"),
+            has_password=user_data.get("has_password", False),
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -119,7 +127,9 @@ async def refresh_user_token_admin(
             token=user_data["token"],
             created_at=user_data.get("created_at"),
             updated_at=user_data.get("updated_at"),
-            is_active=user_data.get("is_active", True)
+            is_active=user_data.get("is_active", True),
+            role=user_data.get("role", "user"),
+            has_password=user_data.get("has_password", False),
         )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -128,26 +138,84 @@ async def refresh_user_token_admin(
 @router.patch("/users/{username}", response_model=UserResponse, tags=["Admin - User Management"])
 async def update_user_admin(
     username: str,
-    is_active: bool,
+    is_active: Optional[bool] = Query(None, description="Older clients send the flag here; prefer the body"),
+    payload: Optional[UserUpdateRequest] = Body(None),
     admin: str = Depends(verify_admin)
 ):
     """
-    Update user (toggle is_active) (Admin only).
+    Change a user's role and/or active flag (Admin only).
+
+    Either change ends the user's sign-in sessions. The last active admin can
+    be neither demoted nor deactivated (409).
     """
+    from app.services import account_service
+
+    role = payload.role if payload else None
+    active = payload.is_active if payload and payload.is_active is not None else is_active
+    if role is None and active is None:
+        raise HTTPException(status_code=422, detail="Nothing to change: send role and/or is_active")
     try:
-        result = await user_manager.set_user_active(username, is_active)
-        if not result:
-            raise HTTPException(status_code=404, detail=f"User not found: {username}")
-        user_data = await user_manager.get_user_any(username)
-        return UserResponse(
-            username=user_data["username"],
-            token=user_data["token"],
-            created_at=user_data.get("created_at"),
-            updated_at=user_data.get("updated_at"),
-            is_active=user_data.get("is_active", True)
-        )
+        if role is not None or active is False:
+            # The guard must see the change before anything is written.
+            account = await account_service.update_account(username, role=role, is_active=active)
+            if account is None:
+                raise HTTPException(status_code=404, detail=f"User not found: {username}")
+        if active is not None:
+            # Also drops the cached API-key and access entries.
+            if not await user_manager.set_user_active(username, active):
+                raise HTTPException(status_code=404, detail=f"User not found: {username}")
+    except account_service.LastAdminError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=422, detail=str(e))
+    await _audit_user_change(
+        "update_user", username, admin, {k: v for k, v in (("role", role), ("is_active", active)) if v is not None})
+    user_data = await user_manager.get_user_any(username)
+    return UserResponse(
+        username=user_data["username"],
+        token=user_data["token"],
+        created_at=user_data.get("created_at"),
+        updated_at=user_data.get("updated_at"),
+        is_active=user_data.get("is_active", True),
+        role=user_data.get("role", "user"),
+        has_password=user_data.get("has_password", False),
+    )
+
+
+@router.put("/users/{username}/password", status_code=204, tags=["Admin - User Management"])
+async def set_user_password_admin(
+    username: str,
+    payload: SetPasswordRequest,
+    admin: str = Depends(verify_admin)
+):
+    """
+    Set a user's sign-in password (Admin only). Ends the user's sign-in sessions.
+
+    This is also how a forgotten admin password is recovered: call it with ADMIN_TOKEN.
+    """
+    from app.services import account_service
+
+    try:
+        account = await account_service.set_password(username, payload.password)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    if account is None:
+        raise HTTPException(status_code=404, detail=f"User not found: {username}")
+    await _audit_user_change("set_user_password", username, admin, {})
+
+
+async def _audit_user_change(action: str, username: str, admin: str, details: dict) -> None:
+    """Record who changed an account. Never the reason a change fails."""
+    try:
+        from app.database import async_session_maker
+        from app.repositories.audit_log_repository import AuditLogRepository
+
+        async with async_session_maker() as session:
+            await AuditLogRepository(session).create(
+                action=action, entity_type="user", entity_id=username, details={**details, "by": admin})
+            await session.commit()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Audit log for {action} on {username} not written: {e}")
 
 
 @router.get("/users/{username}", response_model=UserWithModelsResponse, tags=["Admin - User Management"])
@@ -168,6 +236,8 @@ async def get_user_admin(
             created_at=user_data.get("created_at"),
             updated_at=user_data.get("updated_at"),
             is_active=user_data.get("is_active", True),
+            role=user_data.get("role", "user"),
+            has_password=user_data.get("has_password", False),
             has_all_models=user_models["has_all_models"],
             models=user_models["models"]
         )
@@ -191,6 +261,8 @@ async def list_users_admin(admin: str = Depends(verify_admin)):
             created_at=user.get("created_at"),
             updated_at=user.get("updated_at"),
             is_active=user.get("is_active", True),
+            role=user.get("role", "user"),
+            has_password=user.get("has_password", False),
             has_all_models=user_models["has_all_models"],
             models=user_models["models"]
         ))
@@ -324,13 +396,17 @@ async def create_or_update_model_mapping(
     """
     Create or update a model mapping (Admin only).
 
-    Eğer display_name zaten mevcutsa günceller, yoksa yeni oluşturur.
+    Bir mapping display_name + real_name çiftiyle tanınır: aynı çift varsa
+    güncellenir; display_name aynı, real_name farklıysa o display_name'e İKİNCİ
+    bir mapping eklenir (aynı model farklı node'larda farklı adla). Bir
+    display_name'in tüm node'lara uygulanan tek bir mapping'i olabilir ve bir
+    node yalnız bir mapping'inde yer alabilir; aksi 400 döner.
 
     Request body:
     {
         "display_name": "glm-5:cloud",
         "real_name": "glm-5:cloud",
-        "node_id": 1,             // Opsiyonel: NULL = global (tüm node'lar)
+        "node_ids": [1],          // Opsiyonel: boş = global (tüm node'lar)
         "context_length": "198K"  // Opsiyonel: "128K", "256K", "1M", "32768"
     }
 
@@ -382,11 +458,15 @@ async def update_model_mapping(
     """
     Update an existing model mapping including its display name (Admin only).
 
+    A display name can have several mappings; ``old_real_name`` says which one
+    is meant. It may be left out when the display name has a single mapping.
+
     Request body:
     {
         "display_name": "yeni-isim:latest",
         "real_name": "yeni-isim:cloud",
-        "node_id": 1,
+        "old_real_name": "eski-isim:cloud",
+        "node_ids": [1],
         "context_length": "198K"
     }
     """
@@ -409,6 +489,7 @@ async def update_model_mapping(
             ctx_length_tokens,
             request.capabilities,
             request.node_ids,
+            old_real_name=request.old_real_name,
         )
 
         return await _model_mapping_dict_to_response(mapping)
@@ -421,16 +502,20 @@ async def update_model_mapping(
 @router.delete("/model-mappings/{display_name}", status_code=204, tags=["Admin - Model Mapping"])
 async def delete_model_mapping(
     display_name: str,
+    real_name: Optional[str] = None,
     admin: str = Depends(verify_admin)
 ):
     """
     Delete a model mapping (Admin only).
-    
+
+    A display name can have several mappings. ``?real_name=`` deletes that
+    one; without it every mapping of the display name is deleted.
+
     Note: This does not affect user model assignments.
     Cache is automatically reloaded after deletion.
     """
     try:
-        await model_mapper.delete_mapping(display_name)
+        await model_mapper.delete_mapping(display_name, real_name)
         # Cache is automatically updated in delete_mapping
         return None
     except ValueError as e:

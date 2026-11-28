@@ -1,5 +1,6 @@
 """Repository for OllamaNode operations"""
 
+import logging
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 from sqlalchemy import select, and_, or_
@@ -7,6 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models_db import OllamaNode, NodeModel, NodeLoadMetric
+from app.node_credentials import CredentialUnavailable, routing_node_dict
+from app.node_redaction import stored_node_fields
+
+logger = logging.getLogger(__name__)
 
 
 class NodeRepository:
@@ -36,7 +41,9 @@ class NodeRepository:
         aws_session_token: Optional[str] = None,
         bedrock_auth_mode: Optional[str] = None,
         scoped_models: bool = False,
-        auto_cookie_refresh: bool = False
+        auto_cookie_refresh: bool = False,
+        service_key: Optional[str] = None,
+        credential_id: Optional[int] = None,
     ) -> OllamaNode:
         """Create a new Ollama node"""
         node = OllamaNode(
@@ -60,6 +67,8 @@ class NodeRepository:
             bedrock_auth_mode=bedrock_auth_mode,
             scoped_models=scoped_models,
             auto_cookie_refresh=auto_cookie_refresh,
+            service_key=service_key,
+            credential_id=credential_id,
             health_status='unknown'
         )
         self.session.add(node)
@@ -142,7 +151,13 @@ class NodeRepository:
         return await self.update(node_id, **update_kwargs)
     
     async def get_nodes_with_models(self) -> List[Dict[str, Any]]:
-        """Get all nodes with their models"""
+        """Get all nodes with their models.
+
+        The rows carry the STORED columns, secrets included (the admin API
+        masks them at its boundary). To call a node, resolve its secrets with
+        ``app.node_credentials`` instead: a node that uses a vault credential
+        has no key on its own row.
+        """
         result = await self.session.execute(
             select(OllamaNode)
             .options(selectinload(OllamaNode.node_models))
@@ -150,46 +165,22 @@ class NodeRepository:
         )
         nodes = result.scalars().all()
         
-        return [
-            {
-                "id": node.id,
-                "name": node.name,
-                "base_url": node.base_url,
-                "api_key": node.api_key,
-                "api_key_set": bool(node.api_key),
-                "priority": node.priority,
-                "weight": node.weight,
-                "is_active": node.is_active,
-                "node_type": node.node_type,
-                "warmup_enabled": node.warmup_enabled,
-                "auto_sync_enabled": node.auto_sync_enabled,
-                "code": node.code,
-                "headers": node.headers,
-                "oauth_tokens": node.oauth_tokens,
-                "project_id": node.project_id,
-                "aws_secret_key": node.aws_secret_key,
-                "aws_region": node.aws_region,
-                "aws_session_token": node.aws_session_token,
-                "bedrock_auth_mode": node.bedrock_auth_mode,
-                "scoped_models": node.scoped_models,
-                "auto_cookie_refresh": node.auto_cookie_refresh if node.auto_cookie_refresh is not None else False,
-                "health_status": node.health_status,
-                "last_health_check": node.last_health_check.isoformat() if node.last_health_check else None,
-                "created_at": node.created_at.isoformat() if node.created_at else None,
-                "updated_at": node.updated_at.isoformat() if node.updated_at else None,
-                "model_count": len(node.node_models),
-                "models": [
-                    {
-                        "model_name": m.model_name,
-                        "model_size": m.model_size,
-                        "model_family": m.model_family,
-                        "is_available": m.is_available
-                    }
-                    for m in node.node_models
-                ]
-            }
-            for node in nodes
-        ]
+        rows: List[Dict[str, Any]] = []
+        for node in nodes:
+            row = stored_node_fields(node)
+            row["api_key_set"] = bool(row["api_key"])
+            row["model_count"] = len(node.node_models)
+            row["models"] = [
+                {
+                    "model_name": m.model_name,
+                    "model_size": m.model_size,
+                    "model_family": m.model_family,
+                    "is_available": m.is_available
+                }
+                for m in node.node_models
+            ]
+            rows.append(row)
+        return rows
 
 
 class NodeModelRepository:
@@ -206,7 +197,9 @@ class NodeModelRepository:
         model_family: Optional[str] = None,
         model_capabilities: Optional[Dict[str, Any]] = None,
         digest: Optional[str] = None,
-        modified_at: Optional[str] = None
+        modified_at: Optional[str] = None,
+        context_length: Optional[int] = None,
+        capabilities: Optional[List[str]] = None,
     ) -> NodeModel:
         """Create or update a node model"""
         # Try to find existing
@@ -248,6 +241,15 @@ class NodeModelRepository:
             model.modified_at = modified_dt
             model.last_seen = datetime.now(timezone.utc)
             # is_available korunur — admin manuel set etmis olabilir
+            # Normalised metadata is written only when the sync actually
+            # learned a value: discovery knows nothing about most models on
+            # most rounds, and that must not erase what an earlier round
+            # found. A row locked by an admin is never touched.
+            if not model.metadata_locked:
+                if context_length:
+                    model.context_length = context_length
+                if capabilities is not None:
+                    model.capabilities = capabilities
         else:
             # Create
             model = NodeModel(
@@ -255,6 +257,8 @@ class NodeModelRepository:
                 model_name=model_name,
                 model_size=model_size,
                 model_family=model_family,
+                context_length=context_length,
+                capabilities=capabilities,
                 model_capabilities=model_capabilities,
                 digest=digest,
                 modified_at=modified_dt,
@@ -378,22 +382,12 @@ class NodeModelRepository:
             if node.id in seen_node_ids:
                 continue
             seen_node_ids.add(node.id)
-            nodes_out.append(
-                {
-                    "node_id": node.id,
-                    "node_name": node.name,
-                    "base_url": node.base_url,
-                    "api_key": node.api_key,
-                    "node_type": node.node_type,
-                    "priority": node.priority,
-                    "weight": node.weight,
-                    "health_status": node.health_status,
-                    "headers": node.headers,
-                    "oauth_tokens": node.oauth_tokens,
-                    "project_id": node.project_id,
-                    "scoped_models": node.scoped_models,
-                }
-            )
+            try:
+                nodes_out.append(routing_node_dict(node))
+            except CredentialUnavailable as exc:
+                # One node with a disabled or unreadable credential must not
+                # take the model's other nodes down with it.
+                logger.error(f"[NodeRepo] node {node.id} ({node.name}) skipped: {exc}")
         return nodes_out
     
     async def mark_unavailable(self, node_id: int, model_name: str) -> bool:
@@ -578,6 +572,69 @@ class NodeLoadMetricRepository:
             metric.active_requests -= 1
             await self.session.commit()
     
+    async def record_request(self, node_id: int, duration_ms: int, ok: bool) -> None:
+        """Count one upstream attempt against this node.
+
+        Called once per attempt, successful or not (see
+        ``OllamaProxy._record_node_metric_bg``). Updates the node's latest
+        metric row in place, creating it on the first request.
+        ``avg_response_time_ms`` is ``sum_response_time_ms // total_requests``.
+
+        Never raises: it runs fire-and-forget off the request path, and a
+        metrics write must never surface in a response.
+        """
+        try:
+            result = await self.session.execute(
+                select(NodeLoadMetric)
+                .where(NodeLoadMetric.node_id == node_id)
+                .order_by(NodeLoadMetric.recorded_at.desc())
+                .limit(1)
+            )
+            metric = result.scalar_one_or_none()
+
+            safe_duration = max(int(duration_ms or 0), 0)
+            now = datetime.now(timezone.utc)
+
+            if metric is None:
+                metric = NodeLoadMetric(
+                    node_id=node_id,
+                    active_requests=0,
+                    total_requests_today=1,
+                    total_requests=1,
+                    sum_response_time_ms=safe_duration,
+                    avg_response_time_ms=safe_duration,
+                    error_count=0 if ok else 1,
+                    last_request_at=now,
+                )
+                self.session.add(metric)
+            else:
+                metric.total_requests = (metric.total_requests or 0) + 1
+                metric.sum_response_time_ms = (metric.sum_response_time_ms or 0) + safe_duration
+                metric.avg_response_time_ms = metric.sum_response_time_ms // metric.total_requests
+                if not ok:
+                    metric.error_count = (metric.error_count or 0) + 1
+                metric.total_requests_today = (metric.total_requests_today or 0) + 1
+                metric.last_request_at = now
+
+            await self.session.commit()
+        except Exception as e:
+            logger.error(f"Error recording node request metric for node {node_id}: {e}")
+            try:
+                await self.session.rollback()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _counters(metric: NodeLoadMetric) -> Dict[str, Any]:
+        """Lifetime counters of a metric row, with the derived error rate."""
+        total_requests = metric.total_requests or 0
+        error_count = metric.error_count or 0
+        return {
+            "total_requests": total_requests,
+            "error_count": error_count,
+            "error_rate": (error_count / total_requests) if total_requests else 0.0,
+        }
+
     async def get_current_load(self, node_id: int) -> Optional[Dict[str, Any]]:
         """Get current load metric for a node"""
         result = await self.session.execute(
@@ -594,6 +651,8 @@ class NodeLoadMetricRepository:
                 "active_requests": metric.active_requests,
                 "total_requests_today": metric.total_requests_today,
                 "avg_response_time_ms": metric.avg_response_time_ms,
+                **self._counters(metric),
+                "last_request_at": metric.last_request_at.isoformat() if metric.last_request_at else None,
                 "recorded_at": metric.recorded_at.isoformat() if metric.recorded_at else None
             }
         return None
@@ -614,7 +673,8 @@ class NodeLoadMetricRepository:
             m.node_id: {
                 "active_requests": m.active_requests,
                 "total_requests_today": m.total_requests_today,
-                "avg_response_time_ms": m.avg_response_time_ms
+                "avg_response_time_ms": m.avg_response_time_ms,
+                **self._counters(m),
             }
             for m in metrics
         }

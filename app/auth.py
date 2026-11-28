@@ -1,5 +1,7 @@
 """JWT authentication middleware with admin and model access control"""
 
+import hmac
+from dataclasses import dataclass
 from typing import Optional
 from fastapi import Header, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -12,6 +14,14 @@ from app.redis import CACHE_KEYS, CACHE_TTL
 
 security = HTTPBearer()
 settings = get_settings()
+
+
+def constant_time_equals(provided: str, expected: str) -> bool:
+    """Compare two secrets without leaking, through timing, where they differ.
+
+    Compared as UTF-8 bytes: ``hmac.compare_digest`` rejects non-ASCII ``str``.
+    """
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 async def get_current_user(
@@ -76,29 +86,14 @@ async def get_current_user(
     return username
 
 
-async def verify_admin(
-    authorization: Optional[str] = Header(None)
-) -> str:
-    """
-    Verify admin token
-    
-    Args:
-        authorization: Authorization header (Bearer token)
-    
-    Returns:
-        "admin" if token is valid
-    
-    Raises:
-        HTTPException: 401 if token is invalid or missing
-    """
+def _bearer(authorization: Optional[str]) -> str:
+    """The token of an ``Authorization: Bearer ...`` header, or 401."""
     if not authorization:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing authorization header",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    
-    # Extract token from "Bearer <token>"
     parts = authorization.split()
     if len(parts) != 2 or parts[0].lower() != "bearer":
         raise HTTPException(
@@ -106,17 +101,101 @@ async def verify_admin(
             detail="Invalid authorization header format. Use: Bearer <token>",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    
-    token = parts[1]
-    
-    # Check admin token
-    if token != settings.admin_token:
+    return parts[1]
+
+
+@dataclass(frozen=True)
+class SessionUser:
+    """Whoever is signed in (app/sessions.py)."""
+
+    username: str
+    role: str
+    has_password: bool
+    created_at: Optional[str] = None
+
+
+async def _session_user(token: str) -> Optional[SessionUser]:
+    """The signed-in user behind a session token, when the session is still good.
+
+    Good means: signed by us, not expired, and issued for the account as it is
+    now — still active, same role, and no password change since.
+    """
+    from app import sessions
+    from app.services import account_service
+
+    claims = sessions.decode_session_token(token)
+    if claims is None:
+        return None
+    account = await account_service.get_account(claims["sub"])
+    if account is None or not account.is_active:
+        return None
+    if claims.get("sv") != account.session_version or claims.get("role") != account.role:
+        return None
+    return SessionUser(
+        username=account.username, role=account.role,
+        has_password=account.has_password, created_at=account.created_at,
+    )
+
+
+async def get_session_user(authorization: Optional[str] = Header(None)) -> SessionUser:
+    """The signed-in user of a request (``/me`` and ``/auth/session``).
+
+    Only a session token is accepted here: neither an API key nor the static
+    admin token is a person signing in.
+
+    Raises:
+        HTTPException: 401 when there is no valid session.
+    """
+    user = await _session_user(_bearer(authorization))
+    if user is None:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid admin token"
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not signed in, or the session has ended",
+            headers={"WWW-Authenticate": "Bearer"},
         )
-    
-    return "admin"
+    return user
+
+
+async def verify_admin(
+    authorization: Optional[str] = Header(None)
+) -> str:
+    """
+    Authorize an admin request.
+
+    Two things open ``/admin/*``: the static ``ADMIN_TOKEN`` (automation, and
+    the way in before any admin account exists), and the session of a
+    signed-in user whose role is ``admin``. An API key never does.
+
+    Returns:
+        Who is acting: the admin's username, or "admin" for the static token.
+
+    Raises:
+        HTTPException: 401 for a missing header or an ended session, 403 for
+            anything that is not an admin.
+    """
+    token = _bearer(authorization)
+
+    if constant_time_equals(token, settings.admin_token):
+        return "admin"
+
+    from app import sessions
+
+    if sessions.is_session_token(token):
+        user = await _session_user(token)
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="The session has ended; sign in again",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if user.role == "admin":
+            return user.username
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Invalid admin token"
+    )
 
 
 async def check_model_access(username: str, model_name: str) -> bool:

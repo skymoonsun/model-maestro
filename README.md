@@ -98,14 +98,28 @@ For a more detailed setup guide, see [`docs/SETUP.md`](docs/SETUP.md).
 - **Admin Dashboard** — Next.js 16 panel for visual management of users, nodes, models, groups and audit logs.
 - **Model Mapping** — Translate display names (`gpt-oss:120b`) to real names (`gpt-oss:120b-cloud`) via PostgreSQL with JSON-file caching.
 - **Node-Scoped Model Mappings** — Bind a mapping to a specific node so the same display name can resolve to different real names on different backends.
+- **Several Mappings per Display Name** — One display name can map to a different real name on each node (`gpt-oss` → `gpt-oss:120b-cloud` on an Ollama node, `openai/gpt-oss-120b` on an OpenAI-compatible one). Requests are routed across all of those nodes and each node is sent the name it knows the model by.
+- **Model Metadata Without Mappings** — Each model's context length and capabilities are collected when its node is synced (from the provider's model listing, or Ollama's `/api/show`), so a model nobody mapped still reports a real context window instead of a fixed default. Well-known model families fill the gap for providers that publish nothing, and a value can be set by hand with `PATCH /admin/models/{model}/metadata`, which locks it against later syncs.
+- **System Prompts with Conditions and History** — Admin-defined system prompts are injected by scope (user, node, group, model, mapping) and can be narrowed further with conditions on the request — a header, the model, the group, the node or the user, combined with all/any. Every change of content is kept as a version that can be read and restored.
 - **Node-Scoped Routing via Model Prefix** — Force a request to a specific node by prefixing the model name: `node:trmix:kimi-k2.6:latest` routes directly to the node with code `trmix`.
 - **Multi-Node Load Balancing** — Round-robin, weighted and priority-based strategies across Ollama and vLLM nodes.
 - **Antigravity Support** — Google v1internal API proxy via OAuth 2.0. Access Gemini and Claude models through Google's infrastructure as a first-class provider alongside Ollama and vLLM.
 - **AWS Bedrock Support** — Native AWS Bedrock Converse API node type with automatic credential forwarding, image input and streaming support.
 - **vLLM Support** — Native vLLM (OpenAI-compatible) node type with automatic health checks, model discovery and `Authorization: Bearer` header forwarding.
+- **OpenAI-Compatible Providers** — The `openai` node type takes the provider's API root as its base URL (`https://api.openai.com/v1`, `https://api.deepinfra.com/v1/openai`, `https://api.perplexity.ai`), so providers whose API does not live under `<host>/v1` work without a rewrite proxy.
+- **Ollama-Native Clients on OpenAI-Compatible Nodes** — A client that speaks Ollama's `/api/chat`, `/api/embed` or `/api/embeddings` can be served by an `openai` or `vllm` node: the request is translated to the OpenAI API (options, JSON / schema output, images, tool calls) and the answer is translated back, as NDJSON frames when the client streams. Failover may cross between Ollama and OpenAI-compatible nodes within one request.
+- **Credential Vault** — Store a provider key once, encrypted at rest (Fernet), and attach it to any number of nodes; replace it in one place and every node follows. Secrets are write-only: the admin API never returns a stored value. A built-in catalog of AI services supplies each provider's node type, default API root and credential fields.
 - **Cursor AI Support** — Connect Cursor API keys via the `cursor` node type. Automatically routes OpenAI-compatible requests to Cursor's backend (StandardAgents proxy or Cursor directly) with health checks and model discovery.
 - **Public Tunnel** — One-click Cloudflare (quick or named tunnel) and ngrok integration to expose your local API publicly without manual setup.
 - **Model Groups** — Group models into logical units with fallback chains. Requests dynamically resolve to the best member based on capability tags (vision, tools) and strategy.
+- **Flow Routing** — A model group can be routed by a flow: a small graph in which routers send a request to a member by rule (input size, tools, vision, streaming, caller), by score (latency, load, error rate or cost), by weighted or canary split, in turn, or by what the request is about (a classifier model or embeddings sort it into categories you define) — and status edges say where a request goes when a member fails with a given status, including retrying it with a delay and cooling it down.
+- **Auto Strategy** — The simple alternative to a flow: a short ordered list of rules (`is_vision`, `input_tokens_gte`) picks the member, with an optional ceiling on a request's input size and a per-user daily request cap for the group.
+- **Routing Traces and Simulation** — Every request routed by a flow or auto group leaves a trace of the path it took and every retry or hand-over on the way; a simulate endpoint shows where a request would go without sending it.
+- **Cost Tracking** — Every request is priced from the node that served it: prices per provider and model (entered by hand or read from a public catalog on demand), per-node overrides, cached input at its own rate. Reports by model, group, node, user and day show what the traffic cost and which models still have no price.
+- **Live View** — The requests in flight and a server-sent feed of every request starting, changing model on failover and ending, for a live dashboard. Events carry who, which model and how it ended — never content.
+- **Response Cache** — An opt-in exact cache: a repeated deterministic request is answered from Redis, verbatim (tool calls and streams included), per user or shared per group, with the saving visible in the cost reports.
+- **Web Search Pool** — Several search providers (Ollama web search, SearXNG, Brave) behind the Brave-compatible endpoint: priority order, daily and monthly quotas, cooldown after failures, result caching.
+- **Tracing (OpenTelemetry)** — Optional OTLP export of every model request as a trace with one span per upstream attempt. Metadata only unless you switch content capture on.
 - **Node Health Management** — Automatic health checks, model discovery and availability tracking for Ollama, vLLM, Antigravity, Bedrock **and Cursor** nodes.
 - **Per-Node Warmup Toggle** — Enable or disable model warmup per node via admin UI.
 - **Drag-and-Drop Node Priority** — Reorder node cards in the admin panel to update fallback priority visually.
@@ -216,6 +230,10 @@ OLLAMA_BASE_URL=http://host.docker.internal:11434
 JWT_SECRET_KEY=change-this-to-a-strong-secret
 LOG_LEVEL=INFO
 
+# Credential vault key (optional; falls back to JWT_SECRET_KEY).
+# Must never change once credentials are stored — see "Credentials" below.
+# CREDENTIAL_ENCRYPTION_KEY=
+
 # PostgreSQL
 DATABASE_URL=postgresql+asyncpg://maestro_user:maestro_password@postgres:5432/maestro
 
@@ -225,9 +243,11 @@ REDIS_URL=redis://redis:6379/0
 # Admin Token (for /admin/* endpoints)
 ADMIN_TOKEN=change-this-for-production
 
-# Admin Panel Login
+# The first admin account (created at startup when there is no admin yet).
+# There is no default password: set one of at least 8 characters.
 ADMIN_USERNAME=admin
-ADMIN_PASSWORD=admin
+ADMIN_PASSWORD=
+# SESSION_TTL_HOURS=12
 
 # Swagger / ReDoc Basic Auth
 DOCS_USERNAME=admin
@@ -358,18 +378,28 @@ The Next.js dashboard (`http://localhost:3000`) provides a visual interface for 
 | Page | What you can do |
 |---|---|
 | **Dashboard** | Node health, model counts, user statistics |
-| **Users** | Create users, manage tokens, assign models/nodes/node-models, set limits, activate/deactivate |
+| **Users** | Create users, manage tokens, assign models/nodes/node-models, set limits, activate/deactivate, make a user an admin, set a sign-in password |
 | **Nodes** | Add/edit Ollama, vLLM, Cursor, Antigravity and Bedrock nodes, set codes, view health, trigger discovery, drag-and-drop priority |
 | **AI Models > Models** | Tabbed view for Ollama, vLLM, **Cursor**, Antigravity and Bedrock models with sync buttons, capabilities and context length |
 | **AI Models > Mappings** | Display↔Real name mappings with provider badge (Ollama/vLLM/Antigravity), node-scoped overrides, context length, capabilities, sync caps |
 | **AI Models > Groups** | Create groups, add members, set strategy, reorder fallbacks |
+| **AI Models > Group Routing** | Per group: strategy (incl. `auto` and `flow`), the flow / rules / categories as JSON, the response-cache switches, a "where would this request go?" simulation and the recent routing decisions |
 | **AI Models > Config** | Per-model tool restrictions and settings |
+| **Nodes > Credentials** | The credential vault: provider secrets stored once (write-only), which nodes use them |
+| **Live** | Requests in flight and a feed of them finishing, as they happen |
+| **Costs** | Cost, requests and tokens by model / group / node / user, models without a price, the price table (set, delete, read the public catalog, price past requests), response-cache savings and purge |
+| **Web Search** | The search provider pool: order, quotas, health, a test search |
+| **My Account** | Your own account: API key (show, copy, replace), password, usage, models. The only page a `user` account sees |
 | **Tool Sets** | Create tool groups and assign to models |
-| **Request Logs** | Filterable request history with source identification (Cursor, Claude, OpenClaw, Grafana, etc.) |
+| **Request Logs** | Filterable request history with source identification (Cursor, Claude, OpenClaw, Grafana, etc.), the group a request was addressed to, the node that served it, its cost, cache hits and a trace link |
 | **Settings** | System-wide configuration, tunnel setup |
 | **Audit Logs** | Filterable history of all admin actions |
 
-**Default login:** username `admin`, password from `ADMIN_PASSWORD` in `.env`.
+**Signing in:** with the admin account created at first start from `ADMIN_USERNAME` / `ADMIN_PASSWORD`, or — "Use a token instead" — with `ADMIN_TOKEN`. A user signs in the same way with a password or their API key and lands on **My Account**. There is no default password — see [Accounts and sign-in](#accounts-and-sign-in).
+
+Not in the panel yet (API only): a graphical flow editor, system-prompt conditions and version history, attaching a credential to a node, model metadata overrides.
+
+> The panel's backend address (`BACKEND_URL`) is read when the frontend is **built**: `next build` bakes it into the `/api/proxy` rewrite. Build with the address the server will use.
 
 ---
 
@@ -385,11 +415,46 @@ Every LLM request requires:
 Authorization: Bearer <jwt-token>
 ```
 
-Admin endpoints require:
+Admin endpoints require the static admin token **or** the session of a signed-in admin:
 
 ```
-Authorization: Bearer <admin-token>
+Authorization: Bearer <ADMIN_TOKEN | session token>
 ```
+
+#### Accounts and sign-in
+
+A user has two separate credentials. The **API key** is permanent and opens the model endpoints. A **sign-in session** is short-lived (`SESSION_TTL_HOURS`, default 12), opens `/admin/*` for admins and `/me` for everyone, and is rejected by the model endpoints. Neither works in place of the other.
+
+```bash
+# Sign in: username + password, or (user accounts only) an API key
+curl -X POST http://localhost:8000/auth/login -H "Content-Type: application/json" \
+  -d '{"username": "admin", "password": "..."}'
+# -> {"token": "<session token>", "username": "admin", "role": "admin", "expires_in": 43200}
+
+curl http://localhost:8000/auth/session -H "Authorization: Bearer $SESSION"   # who am I
+curl -X POST http://localhost:8000/auth/logout -H "Authorization: Bearer $SESSION"   # ends every session of the account
+
+# Admin: give a user a password, make a user an admin
+curl -X PUT http://localhost:8000/admin/users/alice/password -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" -d '{"password": "at least 8 characters"}'
+curl -X PATCH http://localhost:8000/admin/users/alice -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" -d '{"role": "admin"}'
+
+# A signed-in user's own pages
+curl http://localhost:8000/me -H "Authorization: Bearer $SESSION"              # account, API key, limits
+curl "http://localhost:8000/me/usage?days=30" -H "Authorization: Bearer $SESSION"
+curl http://localhost:8000/me/models -H "Authorization: Bearer $SESSION"
+curl -X POST http://localhost:8000/me/token/refresh -H "Authorization: Bearer $SESSION"   # new API key
+curl -X POST http://localhost:8000/me/password -H "Authorization: Bearer $SESSION" \
+  -H "Content-Type: application/json" -d '{"current_password": "...", "new_password": "..."}'
+```
+
+- **Roles:** `user` and `admin`. An admin is a user whose role is `admin`; there are no finer permissions.
+- **First admin:** at startup, when no active admin exists, an account is created from `ADMIN_USERNAME` / `ADMIN_PASSWORD`. Without a usable password (empty, shorter than 8, or a well-known default) none is created and the panel is entered with `ADMIN_TOKEN`. The stored password is never overwritten from the environment afterwards.
+- **Forgot the admin password?** Set a new one with `ADMIN_TOKEN`: `PUT /admin/users/<name>/password`.
+- **Sessions end** when the account's password, role or active flag changes, and on logout. Five failed sign-ins for a name from one address are refused for 15 minutes. A wrong password and an unknown user get the same answer.
+- **API-key sign-in** is for user accounts (so a user created by an admin can reach `/me` and set a password). An admin account must sign in with its password: a leaked key must not open the admin API.
+- **Upgrading:** `POST /admin/auth/login` used to compare with the environment and return `ADMIN_TOKEN` itself, and `ADMIN_PASSWORD` defaulted to `admin`. It now signs an admin account in and returns a session token; set `ADMIN_PASSWORD` (or use `ADMIN_TOKEN`) after upgrading.
 
 ### LLM Endpoints
 
@@ -523,14 +588,46 @@ curl -X POST http://localhost:8000/admin/model-mappings \
     "capabilities": ["completion", "tools"]
   }'
 
+# Map the SAME display name to another real name on other nodes
+# (a mapping is identified by display_name + real_name, so this adds a second one)
+curl -X POST http://localhost:8000/admin/model-mappings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "display_name": "gpt-oss:120b",
+    "real_name": "openai/gpt-oss-120b",
+    "node_ids": [4, 5]
+  }'
+
+# Change one of them: old_real_name says which mapping is meant
+curl -X PUT http://localhost:8000/admin/model-mappings/gpt-oss:120b \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "display_name": "gpt-oss:120b",
+    "real_name": "openai/gpt-oss-120b-turbo",
+    "old_real_name": "openai/gpt-oss-120b"
+  }'
+
 # List
 curl http://localhost:8000/admin/model-mappings \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 
-# Delete
+# Delete one mapping of a display name ...
+curl -X DELETE "http://localhost:8000/admin/model-mappings/gpt-oss:120b?real_name=openai/gpt-oss-120b" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# ... or every mapping of it
 curl -X DELETE http://localhost:8000/admin/model-mappings/gpt-oss:120b \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
+
+How several mappings of one display name are resolved:
+
+- A mapping with `node_ids` applies on those nodes; a mapping without applies on every node. On a node that has its own mapping, that one wins over the all-nodes mapping.
+- When every mapping is pinned to nodes, the display name is routed only to those nodes.
+- To keep the real name for a node unambiguous, a display name can have **one** all-nodes mapping, and a node can appear in only one of its mappings. Anything else is rejected with `400`.
+- The first mapping that has a context length (or capabilities) describes the display name in model lists.
 
 **Nodes**
 
@@ -569,6 +666,293 @@ curl -X PATCH http://localhost:8000/admin/nodes/batch/priority \
   -H "Content-Type: application/json" \
   -d '{"priorities": [{"id": 1, "priority": 200}, {"id": 2, "priority": 100}]}'
 ```
+
+**Credentials**
+
+A credential holds a provider secret, encrypted in the database, that nodes point at instead of carrying their own key. The secret is write-only: responses report which fields are set (`has_secret_fields`), never their values.
+
+```bash
+# What can a credential belong to, and which fields does its secret have?
+curl http://localhost:8000/admin/credentials/services \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# Store a key
+curl -X POST http://localhost:8000/admin/credentials \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Team OpenAI",
+    "slug": "team-openai",
+    "service_key": "openai",
+    "secret": {"api_key": "sk-..."}
+  }'
+
+# Create a node that uses it (node type and base URL come from the service)
+curl -X POST http://localhost:8000/admin/nodes \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "openai-main", "service_key": "openai", "credential_id": 1}'
+
+# Attach it to an existing node / detach it again
+curl -X PATCH http://localhost:8000/admin/nodes/3 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"credential_id": 1}'      # {"credential_id": 0} detaches
+
+# Replace the key: every node using the credential is health-checked and
+# the result is returned as node_health
+curl -X PATCH http://localhost:8000/admin/credentials/1 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"secret": {"api_key": "sk-new..."}}'
+
+# Switch a key off everywhere at once (nodes using it stop serving)
+curl -X PATCH http://localhost:8000/admin/credentials/1 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"is_active": false}'
+```
+
+Notes:
+
+- A node without a credential keeps working from the key stored on the node itself; nothing has to be migrated.
+- A node that uses a credential cannot also carry a key of its own — the request is rejected rather than silently ignoring one of them.
+- A credential cannot be deleted while a node still uses it.
+- The encryption key is derived from `CREDENTIAL_ENCRYPTION_KEY`, or from `JWT_SECRET_KEY` when that is unset. **If the key in use changes, stored credentials can no longer be decrypted** (`readable: false`) and their secrets must be sent again. Set a dedicated `CREDENTIAL_ENCRYPTION_KEY` if you ever plan to rotate the JWT secret.
+- For an Antigravity credential, create it with an empty secret, attach it to the node and run the node's Google sign-in: the tokens are stored in the credential.
+
+**Flow routing**
+
+A group whose `strategy` is `flow` is routed by the graph in its `flow_config`:
+
+```bash
+curl -X PUT http://localhost:8000/admin/model-groups/fast \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "strategy": "flow",
+    "flow_config": {
+      "nodes": [
+        {"id": "in", "type": "entry"},
+        {"id": "size", "type": "router", "router": "rule"},
+        {"id": "big", "type": "member", "member_id": 11},
+        {"id": "small", "type": "member", "member_id": 12},
+        {"id": "spare", "type": "member", "member_id": 13}
+      ],
+      "edges": [
+        {"id": "e0", "from": "in", "to": "size", "kind": "route"},
+        {"id": "e1", "from": "size", "to": "big", "kind": "route",
+         "when": {"conditions": [{"field": "input_chars", "op": ">", "value": 8000}]}},
+        {"id": "e2", "from": "size", "to": "small", "kind": "route", "when": {"else": true}},
+        {"id": "retry", "from": "big", "to": "big", "kind": "status", "when": {"codes": [429]},
+         "action": {"max_retries": 2, "retry_delay_sec": 1, "cooldown_sec": 60}},
+        {"id": "s1", "from": "big", "to": "spare", "kind": "status", "when": {"codes": ["5xx", 429]}}
+      ],
+      "default_target": "small"
+    }
+  }'
+```
+
+- **Nodes:** one `entry`, `router`s and `member`s (`member_id` is the id of a member of this group).
+- **Routers:** `rule` (edges with `conditions` on `input_chars`, `message_count`, `has_vision`, `has_tools`, `stream`, `username`, plus exactly one `else` edge), `score` (`score_metric`: `latency`, `load`, `error_rate` or `cost` — the member's `cost_per_1m`), `weighted` / `canary` (`when.weight`), `round_robin`, `content` / `semantic` (see below).
+- **Status edges** leave a member: `when.codes` lists the statuses they answer to (`"4xx"` / `"5xx"` or numbers; none = any failure) and `when.node_scope` can limit them to failures on given nodes. An edge back to the same member retries it; its `action` sets how often, the pause, and a cooldown afterwards. A node that cannot be reached counts as 503.
+- After a failure the flow decides who is next. When it has nowhere left to go — no matching edge, and `default_target` already used — the request fails; the group's other members are **not** tried.
+- A flow is validated when saved (`422` with every problem). An unfinished flow may be stored while the group uses another strategy; switching to `flow` needs one in which a member can be reached from the entry.
+
+**Routing by what a request is about**
+
+```bash
+# Categories and the classifier model belong to the group; the flow's router uses them
+curl -X PUT http://localhost:8000/admin/model-groups/smart \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "strategy": "flow",
+    "router_model": "small-fast-model",
+    "content_categories": [
+      {"name": "code", "description": "Programming, debugging, reviewing code"},
+      {"name": "legal", "description": "Contracts, regulation, compliance"}
+    ],
+    "flow_config": {
+      "nodes": [
+        {"id": "in", "type": "entry"},
+        {"id": "topic", "type": "router", "router": "content"},
+        {"id": "coder", "type": "member", "member_id": 1},
+        {"id": "careful", "type": "member", "member_id": 2},
+        {"id": "general", "type": "member", "member_id": 3}
+      ],
+      "edges": [
+        {"id": "e0", "from": "in", "to": "topic", "kind": "route"},
+        {"id": "e1", "from": "topic", "to": "coder", "kind": "route", "when": {"category": "code"}},
+        {"id": "e2", "from": "topic", "to": "careful", "kind": "route", "when": {"category": "legal"}},
+        {"id": "e3", "from": "topic", "to": "general", "kind": "route"}
+      ]
+    }
+  }'
+```
+
+- A **`content`** router asks a chat model (the node's `router_model`, else the group's) to name the category of the last user message. A **`semantic`** router compares the message with every category by embedding (the node's `router_model`, else `ROUTING_EMBED_MODEL`) and takes the nearest; `semantic_threshold` (-1 to 1) is the least similarity that still counts. Category embeddings are computed once and kept in memory.
+- Edges of such a router carry `when.category`. One edge may leave it out: it takes every request that got no category — the classifier failed, timed out (`CONTENT_ROUTER_TIMEOUT_SEC`, default 8) or named none — or whose category has no edge. Without such an edge those requests take the router's first edge.
+- The model is asked only when a request reaches the router, once per request (a failover that passes the router again reuses the answer), and the answer is in the trace as a `classify` step. Simulating such a group asks the model for real.
+- The gateway makes this call itself, in process: it needs no token, is not counted against a user, and admin system prompts are not applied to it. `router_model` can be any model or group the gateway serves.
+- A category that an edge uses cannot be removed, and a `content` router needs a classifier model on the node or the group; both are checked whenever the flow, the categories or the model change.
+
+**Auto strategy, traces and simulation**
+
+```bash
+# A group that picks its member by rules, with two limits
+curl -X PUT http://localhost:8000/admin/model-groups/auto \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "strategy": "auto",
+    "auto_rules": [
+      {"condition": "is_vision", "target_model": "vision-model"},
+      {"condition": "input_tokens_gte", "value": 8000, "target_model": "big-context-model"}
+    ],
+    "auto_max_input_tokens": 120000,
+    "auto_daily_request_cap": 200
+  }'
+
+# Where would this request go? (nothing is sent, nothing is stored)
+curl -X POST http://localhost:8000/admin/model-groups/auto/simulate \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "hello", "username": "alice"}'
+
+# What did recent requests do? Newest first; continue with ?before_id=<last id>
+curl "http://localhost:8000/admin/model-groups/auto/routing-traces?limit=50" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+- **Auto rules** are tried in order; the first that matches the request and names an active member wins, otherwise the group uses its priority order. Input size is an estimate (about four characters per token).
+- **Limits:** input over `auto_max_input_tokens` is refused with `413`; a user past `auto_daily_request_cap` gets `429`. An oversized request does not use up the daily allowance. Without Redis the daily cap is not enforced.
+- **Traces** are kept for `ROUTING_TRACE_RETENTION_DAYS` (default 14) and exist for `flow` and `auto` groups. A trace lists the first pick with its path, each `classify`, `retry`, `cooldown`, `goto`, `default` and `give_up`, the final status and the last member tried.
+
+**Costs**
+
+```bash
+# Read the public price catalog (models.dev by default) into the price table
+curl -X POST http://localhost:8000/admin/costs/prices/sync -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# Or set a price yourself (USD per 1M tokens). provider_key "" = wherever the model is served.
+curl -X POST http://localhost:8000/admin/costs/prices \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"provider_key": "openai", "model_key": "gpt-4o", "input_per_1m": 2.5, "output_per_1m": 10, "cache_read_per_1m": 1.25}'
+
+# Charge one model on one node at a given price, whatever its provider says
+curl -X PUT http://localhost:8000/admin/costs/bindings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"node_id": 3, "model_name": "llama3:70b", "price_id": 12}'
+
+# Reports: summary, by-model, by-group, by-node, by-user, daily, cache, unpriced
+curl "http://localhost:8000/admin/costs/by-model?days=7&group=coding" -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# After adding a price: give a cost to the logged requests that had none
+curl -X POST http://localhost:8000/admin/costs/reprice \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"days": 30}'
+```
+
+- **How a request is priced:** a binding for that node and model → the price of the node's own provider → a price entered for any provider. Another provider's price is never borrowed. A node's provider comes from its service, else from the host it talks to.
+- **Not billed per token:** requests on `ollama` / `vllm` nodes are `local` (cost 0) unless you enter a price for them; `antigravity` / `cursor` are `flat`. A model with tokens but no price is **unpriced** (cost `null`, not 0) and listed by `/admin/costs/unpriced`.
+- **Cached input** reported by the provider (`prompt_tokens_details.cached_tokens` and the like) is charged at `cache_read_per_1m` when the price has one.
+- The price applied is stored with each request, so changing a price later does not rewrite history; `reprice` only fills in requests that have no cost. Requests logged before the node was recorded cannot be priced.
+- The catalog is only contacted when you call `sync`, or on a schedule if you set `PRICE_CATALOG_SYNC_HOURS`. Prices you entered are never overwritten by it.
+- Report filters: `days` (default 30) or `start` / `end` dates, `user`, `node_id` (`0` = no node), `model`, `group`. Days are UTC. Request Logs show the group, node, cost and cached tokens of each request.
+
+**Live view**
+
+```bash
+curl http://localhost:8000/admin/live/inflight -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -N http://localhost:8000/admin/live/stream -H "Authorization: Bearer $ADMIN_TOKEN"   # server-sent events
+```
+
+The stream opens with a `snapshot` event (requests in flight) and then sends one event per `start`, `update` (a group resolved to a member, a failover moved the request) and `end` (`status_code`, `duration_ms`, `total_tokens`; `499` = the client went away mid-stream). Needs Redis; without it the endpoints answer with nothing in flight.
+
+**Response cache**
+
+```bash
+# 1. Master switch and lifetime (system settings)
+curl -X PUT http://localhost:8000/admin/config \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"cache": {"enabled": true, "ttl_sec": 3600}}'
+
+# 2. Per group: on, and whether users share answers ("global") or not ("isolated", the default)
+curl -X PUT http://localhost:8000/admin/model-groups/coding \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"cache_enabled": true, "cache_scope": "isolated"}'
+
+curl http://localhost:8000/admin/cache -H "Authorization: Bearer $ADMIN_TOKEN"            # settings and entry count
+curl -X DELETE http://localhost:8000/admin/cache -H "Authorization: Bearer $ADMIN_TOKEN"  # empty it
+```
+
+- Applies to `/v1/chat/completions` and `/api/chat`. Off unless **both** switches are on; requests that name a model directly need `cache.ungrouped_enabled`.
+- Only deterministic requests are cached (`temperature: 0`) unless `cache.allow_nonzero_temperature` is set.
+- The key covers the final request (admin system prompts included), the name the client asked for, the endpoint and whether the answer is streamed. A hit is replayed **verbatim** — the stored JSON, or the stored stream chunk for chunk — so tool calls and finish reasons are exactly as the model gave them. Plain and streamed answers are cached separately.
+- A client can send `X-Maestro-Cache: no-cache` (fetch a fresh answer and store it) or `no-store` (stay out of the cache). A hit answers with `X-Maestro-Cache: HIT` and `X-Maestro-Cache-Age`.
+- A hit is logged with no tokens, `cache_status: "hit"` and what the original answer cost as `cost_saved_usd`; `/admin/costs/cache` adds it up. Entries expire after `cache.ttl_sec`; purge after changing something the key cannot see (a model's behaviour, a group's members).
+
+**Web search pool**
+
+```bash
+curl -X POST http://localhost:8000/admin/search/providers \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "searx", "kind": "searxng", "base_url": "https://searx.example.org", "priority": 10, "daily_cap": 500}'
+
+curl -X POST http://localhost:8000/admin/search/test \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"query": "latest python release"}'
+```
+
+- Kinds: `ollama` (hosted web search, needs a key), `searxng` (your instance; it must allow `format=json`), `brave` (needs a key). `base_url` is optional for `ollama` and `brave`.
+- A search goes to the highest `priority` first; providers of the same priority take turns. One that is over its `daily_cap` / `monthly_cap` or cooling down after a failure is skipped, and when a provider fails the next is tried. A failed search is not counted against a quota.
+- Keys are stored encrypted and never returned (`has_key`). Results are cached for `search.cache_ttl_sec`; cooldowns are in the `search.*` system settings.
+- Once the pool has an active provider, `GET /res/v1/web/search` uses it; with an empty pool the single address in the system settings is used as before.
+
+**Tracing**
+
+Set `OTLP_ENDPOINT` to an OTLP/HTTP collector (Phoenix, Jaeger, an OpenTelemetry Collector, …) and every model request is exported as one trace: a root span for the request and one child span per upstream attempt, so a failover shows as the attempts it was made of. A client's `traceparent` header is continued. Request Logs carry the `trace_id`, and a link when `TRACE_URL_TEMPLATE` is set. Prompts and answers are **not** exported unless `TRACING_CAPTURE_CONTENT=true`.
+
+**System Prompts**
+
+```bash
+# Inject a prompt for one model, but only for requests that carry a header
+curl -X POST http://localhost:8000/admin/system-prompts \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "scope_type": "model",
+    "scope_value": "qwen3:cloud",
+    "prompt": "Answer briefly.",
+    "conditions": {
+      "match": "all",
+      "groups": [{"match": "any", "conditions": [
+        {"source": "header", "key": "x-persona", "op": "equals", "value": "human"},
+        {"source": "user", "op": "regex", "value": "^support-"}
+      ]}]
+    }
+  }'
+
+# Change it (a change of text, target, description or conditions is a new version;
+# "conditions": null removes the conditions)
+curl -X PATCH http://localhost:8000/admin/system-prompts/1 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Answer briefly and cite sources."}'
+
+# History, newest first; one version; bring an earlier one back
+curl http://localhost:8000/admin/system-prompts/1/versions -H "Authorization: Bearer $ADMIN_TOKEN"
+curl http://localhost:8000/admin/system-prompts/1/versions/1 -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -X POST http://localhost:8000/admin/system-prompts/1/versions/1/restore \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+Conditions:
+
+- **Sources:** `header` (needs `key`), `model` (real name), `mapping` (display name), `group`, `node` (name, code or id), `user`.
+- **Operators:** `equals`, `not_equals`, `contains`, `not_contains` (case-insensitive), `regex`, `exists`, `not_exists`.
+- A source that is absent fails every comparison, the negative ones too; use `not_exists` to say "not there".
+- Header conditions see the request headers on `/v1/chat/completions`, `/api/chat` and `/api/generate`. Cookies and credentials are never visible to them.
+- Restoring a version copies its content onto the prompt as a new version; whether the prompt is active and its priority stay as they are. The newest 50 versions of a prompt are kept.
 
 **Tunnel**
 

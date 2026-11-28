@@ -32,7 +32,19 @@ from app.repositories.node_repository import (
 from app.node_manager import node_manager
 from app.load_balancer import load_balancer
 from app.auth import verify_admin
+from app.node_redaction import (
+    public_node_fields,
+    redact_node_changes,
+    redact_node_payload,
+    restore_masked_headers,
+    restore_masked_oauth_tokens,
+    unmask_secret,
+)
 from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.credential_repository import CredentialRepository
+from app.ai_services import get_service
+from app.crypto import SecretDecryptionError, decrypt_secret
+from app.node_credentials import CredentialUnavailable, persist_oauth_tokens, resolve_node_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +89,64 @@ def _validate_cursor_node_fields(
         )
 
 
+_KEY_ON_CREDENTIAL_NODE = (
+    "This node takes its key from a credential, so a key entered on the node would be "
+    "ignored. Change the key on the credential, or detach the credential first."
+)
+
+
+def _require_service(service_key: str):
+    """The catalog service for ``service_key``; 400 when there is none."""
+    service = get_service(service_key)
+    if service is None:
+        raise HTTPException(status_code=400, detail=f"Unknown AI service: {service_key}")
+    return service
+
+
+def _check_credential_fits(credential, service_key: Optional[str], node_type: str) -> None:
+    """A credential must belong to the node's service — or, when the node names
+    none, to a service that speaks the node's type — so that its secret is read
+    into the right slots."""
+    if service_key:
+        if credential.service_key != service_key:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"credential service '{credential.service_key}' does not match "
+                    f"node service '{service_key}'"
+                ),
+            )
+        return
+    credential_service = get_service(credential.service_key)
+    if credential_service is None or credential_service.node_type != node_type:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"credential service '{credential.service_key}' is incompatible "
+                f"with node type '{node_type}'"
+            ),
+        )
+
+
+def _credential_secret(credential) -> dict:
+    """The credential's decrypted secret; 400 when it cannot be read."""
+    try:
+        return decrypt_secret(credential.secret_encrypted)
+    except SecretDecryptionError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"credential '{credential.slug}' cannot be decrypted with the current key",
+        )
+
+
+def _resolved_secrets(node):
+    """The node's secrets through the vault bridge; 400 when its credential cannot be used."""
+    try:
+        return resolve_node_secrets(node)
+    except CredentialUnavailable as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 # ==================== NODE MANAGEMENT ====================
 
 @router.post("", response_model=OllamaNodeResponse)
@@ -109,6 +179,31 @@ async def create_node(
             if existing_code:
                 raise HTTPException(status_code=400, detail=f"Node code '{request.code}' already exists")
 
+        # A mask is what responses show in place of a stored secret; on create
+        # there is nothing stored for it to stand for.
+        api_key = unmask_secret(request.api_key)
+
+        # ------------------------------------------------------------------
+        # Catalog service and vault credential. A named service decides the
+        # node type and the default address; without one the request's
+        # node_type applies as before.
+        # ------------------------------------------------------------------
+        node_type = request.node_type or 'ollama'
+        service = None
+        if request.service_key:
+            service = _require_service(request.service_key)
+            node_type = service.node_type
+
+        credential_secret: dict = {}
+        if request.credential_id is not None:
+            credential = await CredentialRepository(session).get_by_id(request.credential_id)
+            if credential is None:
+                raise HTTPException(status_code=400, detail=f"credential {request.credential_id} not found")
+            _check_credential_fits(credential, request.service_key, node_type)
+            if api_key or unmask_secret(request.aws_secret_key) or unmask_secret(request.aws_session_token):
+                raise HTTPException(status_code=400, detail=_KEY_ON_CREDENTIAL_NODE)
+            credential_secret = _credential_secret(credential)
+
         # ------------------------------------------------------------------
         # Resolve provider-specific base_url (managed nodes ignore user input)
         # ------------------------------------------------------------------
@@ -117,52 +212,75 @@ async def create_node(
         aws_session = None
         bedrock_mode = None
 
-        if request.node_type == 'bedrock':
-            region = request.aws_region or 'us-east-1'
+        if node_type == 'bedrock':
+            region = request.aws_region or credential_secret.get("region") or 'us-east-1'
             base_url = f"https://bedrock-runtime.{region}.amazonaws.com"
-            bedrock_mode = _validate_bedrock_node_fields(
-                api_key=request.api_key,
-                aws_secret_key=request.aws_secret_key,
-                aws_region=request.aws_region,
-                bedrock_auth_mode=request.bedrock_auth_mode,
-            )
-            aws_secret = request.aws_secret_key
-            aws_session = request.aws_session_token
-            if bedrock_mode == 'api_key':
-                aws_secret = None
-                aws_session = None
+            if request.credential_id is not None:
+                # Keys and region come from the credential (its schema was
+                # checked when it was stored); the auth mode is worked out per
+                # request from what the credential holds.
+                bedrock_mode = request.bedrock_auth_mode
+            else:
+                bedrock_mode = _validate_bedrock_node_fields(
+                    api_key=api_key,
+                    aws_secret_key=unmask_secret(request.aws_secret_key),
+                    aws_region=request.aws_region,
+                    bedrock_auth_mode=request.bedrock_auth_mode,
+                )
+                aws_secret = unmask_secret(request.aws_secret_key)
+                aws_session = unmask_secret(request.aws_session_token)
+                if bedrock_mode == 'api_key':
+                    aws_secret = None
+                    aws_session = None
 
-        elif request.node_type == 'cursor':
+        elif node_type == 'antigravity':
+            # Requests go to Google's API; the address only identifies the
+            # node. Give it a unique placeholder when none was entered.
+            if not base_url or not base_url.strip():
+                slug = request.code or re.sub(r'[^a-z0-9-]+', '-', request.name.lower()).strip('-') or 'node'
+                base_url = f"antigravity://{slug}"
+
+        elif node_type == 'cursor':
             from app.cursor_proxy import _cursor_base_url
 
-            _validate_cursor_node_fields(api_key=request.api_key)
+            _validate_cursor_node_fields(api_key=api_key or credential_secret.get("api_key"))
             # Use the supplied proxy URL if present, otherwise fall back
             # to the third-party default (https://cursor-api.standardagents.ai/v1).
             if not base_url or not base_url.strip():
                 base_url = f"{_cursor_base_url()}/v1"
 
+        if (not base_url or not base_url.strip()) and service and service.default_base_url:
+            base_url = service.default_base_url
+        if not base_url or not base_url.strip():
+            raise HTTPException(status_code=400, detail="base_url is required for this node")
+
         # Create node
         node = await repo.create(
             name=request.name,
             base_url=base_url,
-            api_key=request.api_key,
+            api_key=api_key,
             priority=request.priority or 0,
             weight=request.weight or 100,
             is_active=request.is_active if request.is_active is not None else True,
-            node_type=request.node_type or 'ollama',
+            node_type=node_type,
             warmup_enabled=request.warmup_enabled if request.warmup_enabled is not None else True,
             auto_sync_enabled=request.auto_sync_enabled if request.auto_sync_enabled is not None else True,
             health_check_url=request.health_check_url,
             code=request.code,
-            headers=request.headers,
-            oauth_tokens=request.oauth_tokens.model_dump() if request.oauth_tokens else None,
+            headers=restore_masked_headers(request.headers, None),
+            oauth_tokens=(
+                restore_masked_oauth_tokens(request.oauth_tokens.model_dump(), None)
+                if request.oauth_tokens else None
+            ),
             project_id=request.project_id,
             aws_secret_key=aws_secret,
             aws_region=request.aws_region,
             aws_session_token=aws_session,
             bedrock_auth_mode=bedrock_mode,
             scoped_models=request.scoped_models if request.scoped_models is not None else False,
-            auto_cookie_refresh=request.auto_cookie_refresh if request.auto_cookie_refresh is not None else False
+            auto_cookie_refresh=request.auto_cookie_refresh if request.auto_cookie_refresh is not None else False,
+            service_key=request.service_key or None,
+            credential_id=request.credential_id,
         )
 
         # Audit log
@@ -179,33 +297,7 @@ async def create_node(
         await node_manager.invalidate_cache()
         await load_balancer.invalidate_cache()
 
-        return OllamaNodeResponse(
-            id=node.id,
-            name=node.name,
-            base_url=node.base_url,
-            api_key=node.api_key,
-            api_key_set=bool(node.api_key),
-            priority=node.priority,
-            weight=node.weight,
-            is_active=node.is_active,
-            node_type=node.node_type,
-            warmup_enabled=node.warmup_enabled,
-            auto_sync_enabled=node.auto_sync_enabled,
-            code=node.code,
-            health_status=node.health_status,
-            last_health_check=node.last_health_check.isoformat() if node.last_health_check else None,
-            created_at=node.created_at.isoformat() if node.created_at else None,
-            updated_at=node.updated_at.isoformat() if node.updated_at else None,
-            headers=node.headers,
-            oauth_tokens=node.oauth_tokens,
-            project_id=node.project_id,
-            aws_secret_key=node.aws_secret_key,
-            aws_region=node.aws_region,
-            aws_session_token=node.aws_session_token,
-            bedrock_auth_mode=getattr(node, "bedrock_auth_mode", None),
-            scoped_models=node.scoped_models if node.scoped_models is not None else False,
-            auto_cookie_refresh=node.auto_cookie_refresh if node.auto_cookie_refresh is not None else False
-        )
+        return OllamaNodeResponse(**public_node_fields(node))
 
 
 @router.get("", response_model=List[OllamaNodeDetailResponse])
@@ -222,8 +314,10 @@ async def list_nodes(
         
         if active_only:
             nodes = [n for n in nodes if n["is_active"]]
-        
-        return nodes
+
+        # The repository rows carry the real credentials (internal callers
+        # need them to reach the nodes); mask them at the API boundary.
+        return [redact_node_payload(n) for n in nodes]
 
 
 @router.get("/{node_id}", response_model=OllamaNodeDetailResponse)
@@ -245,30 +339,7 @@ async def get_node(
         models = await model_repo.get_models_for_node(node_id)
         
         return OllamaNodeDetailResponse(
-            id=node.id,
-            name=node.name,
-            base_url=node.base_url,
-            api_key=node.api_key,
-            api_key_set=bool(node.api_key),
-            priority=node.priority,
-            weight=node.weight,
-            is_active=node.is_active,
-            node_type=node.node_type,
-            warmup_enabled=node.warmup_enabled,
-            auto_sync_enabled=node.auto_sync_enabled,
-            code=node.code,
-            health_status=node.health_status,
-            last_health_check=node.last_health_check.isoformat() if node.last_health_check else None,
-            created_at=node.created_at.isoformat() if node.created_at else None,
-            updated_at=node.updated_at.isoformat() if node.updated_at else None,
-            headers=node.headers,
-            oauth_tokens=node.oauth_tokens,
-            project_id=node.project_id,
-            aws_secret_key=node.aws_secret_key,
-            aws_region=node.aws_region,
-            aws_session_token=node.aws_session_token,
-            bedrock_auth_mode=getattr(node, "bedrock_auth_mode", None),
-            auto_cookie_refresh=node.auto_cookie_refresh if node.auto_cookie_refresh is not None else False,
+            **public_node_fields(node),
             model_count=len(models),
             models=[
                 {
@@ -311,7 +382,8 @@ async def update_node(
         if request.base_url is not None:
             update_data["base_url"] = request.base_url
         
-        if request.api_key is not None:
+        # A secret sent back as the mask was not edited: leave it as stored.
+        if unmask_secret(request.api_key) is not None:
             update_data["api_key"] = request.api_key
         
         if request.priority is not None:
@@ -325,6 +397,43 @@ async def update_node(
 
         if request.node_type is not None:
             update_data["node_type"] = request.node_type
+
+        # Catalog service: a named service decides the node type; "" clears it.
+        if request.service_key is not None:
+            if request.service_key == "":
+                update_data["service_key"] = None
+            else:
+                update_data["service_key"] = request.service_key
+                update_data["node_type"] = _require_service(request.service_key).node_type
+        elif "node_type" in update_data and existing_node.service_key:
+            # The node type was changed on its own: a service that speaks
+            # another type no longer describes this node.
+            current_service = get_service(existing_node.service_key)
+            if current_service is None or current_service.node_type != update_data["node_type"]:
+                update_data["service_key"] = None
+
+        # Vault credential: 0 (or a negative id) detaches it.
+        if request.credential_id is not None:
+            update_data["credential_id"] = request.credential_id if request.credential_id > 0 else None
+
+        effective_credential_id = update_data.get("credential_id", existing_node.credential_id)
+        credential_secret: dict = {}
+        if effective_credential_id is not None:
+            credential = await CredentialRepository(session).get_by_id(effective_credential_id)
+            if credential is None:
+                raise HTTPException(status_code=400, detail=f"credential {effective_credential_id} not found")
+            if {"credential_id", "service_key", "node_type"} & update_data.keys():
+                _check_credential_fits(
+                    credential,
+                    update_data.get("service_key", existing_node.service_key),
+                    update_data.get("node_type", existing_node.node_type),
+                )
+            if any(
+                unmask_secret(value) is not None
+                for value in (request.api_key, request.aws_secret_key, request.aws_session_token)
+            ):
+                raise HTTPException(status_code=400, detail=_KEY_ON_CREDENTIAL_NODE)
+            credential_secret = _credential_secret(credential)
 
         if request.warmup_enabled is not None:
             update_data["warmup_enabled"] = request.warmup_enabled
@@ -347,28 +456,33 @@ async def update_node(
                 update_data["code"] = request.code
 
         if request.headers is not None:
-            update_data["headers"] = request.headers if request.headers else None
+            update_data["headers"] = restore_masked_headers(request.headers, existing_node.headers) or None
 
         if request.oauth_tokens is not None:
-            update_data["oauth_tokens"] = request.oauth_tokens.model_dump() if request.oauth_tokens else None
+            update_data["oauth_tokens"] = restore_masked_oauth_tokens(
+                request.oauth_tokens.model_dump(), existing_node.oauth_tokens
+            ) or None
 
         if request.project_id is not None:
             update_data["project_id"] = request.project_id
 
-        if request.aws_secret_key is not None:
+        if unmask_secret(request.aws_secret_key) is not None:
             update_data["aws_secret_key"] = request.aws_secret_key
 
         if request.aws_region is not None:
             update_data["aws_region"] = request.aws_region
 
-        if request.aws_session_token is not None:
+        if unmask_secret(request.aws_session_token) is not None:
             update_data["aws_session_token"] = request.aws_session_token
 
         if request.bedrock_auth_mode is not None:
             update_data["bedrock_auth_mode"] = request.bedrock_auth_mode
 
         effective_type = update_data.get("node_type", existing_node.node_type)
-        if effective_type == "bedrock":
+        # With a credential the keys live in the vault and the node's own
+        # columns are legitimately empty; checking them would make such a node
+        # impossible to edit at all.
+        if effective_type == "bedrock" and effective_credential_id is None:
             mode = _validate_bedrock_node_fields(
                 api_key=update_data.get("api_key", existing_node.api_key),
                 aws_secret_key=update_data.get("aws_secret_key", existing_node.aws_secret_key),
@@ -386,7 +500,8 @@ async def update_node(
             from app.cursor_proxy import _cursor_base_url
 
             _validate_cursor_node_fields(
-                api_key=update_data.get("api_key", existing_node.api_key),
+                api_key=credential_secret.get("api_key") if effective_credential_id is not None
+                else update_data.get("api_key", existing_node.api_key),
             )
             # If the user sent base_url (even empty string) set a sensible default;
             # otherwise leave the existing value untouched (partial update).
@@ -417,37 +532,11 @@ async def update_node(
             action="update_node",
             entity_type="node",
             entity_id=str(node.id),
-            details=update_data,
+            details=redact_node_changes(update_data),
             admin_ip=None
         )
         
-        return OllamaNodeResponse(
-            id=node.id,
-            name=node.name,
-            base_url=node.base_url,
-            api_key=node.api_key,
-            api_key_set=bool(node.api_key),
-            priority=node.priority,
-            weight=node.weight,
-            is_active=node.is_active,
-            node_type=node.node_type,
-            warmup_enabled=node.warmup_enabled,
-            auto_sync_enabled=node.auto_sync_enabled,
-            code=node.code,
-            health_status=node.health_status,
-            last_health_check=node.last_health_check.isoformat() if node.last_health_check else None,
-            created_at=node.created_at.isoformat() if node.created_at else None,
-            updated_at=node.updated_at.isoformat() if node.updated_at else None,
-            headers=node.headers,
-            oauth_tokens=node.oauth_tokens,
-            project_id=node.project_id,
-            aws_secret_key=node.aws_secret_key,
-            aws_region=node.aws_region,
-            aws_session_token=node.aws_session_token,
-            bedrock_auth_mode=getattr(node, "bedrock_auth_mode", None),
-            scoped_models=node.scoped_models if node.scoped_models is not None else False,
-            auto_cookie_refresh=node.auto_cookie_refresh if node.auto_cookie_refresh is not None else False
-        )
+        return OllamaNodeResponse(**public_node_fields(node))
 
 
 @router.delete("/{node_id}")
@@ -507,21 +596,9 @@ async def check_node_health(
         if not node:
             raise HTTPException(status_code=404, detail=f"Node {node_id} not found")
         
-        # Perform health check
-        is_healthy, error, updated_headers = await node_manager.health_check_node(
-            node.base_url,
-            node.api_key,
-            node_type=getattr(node, 'node_type', 'ollama'),
-            headers=getattr(node, 'headers', None),
-            oauth_tokens=getattr(node, 'oauth_tokens', None),
-            project_id=getattr(node, 'project_id', None),
-            aws_secret_key=getattr(node, 'aws_secret_key', None),
-            aws_region=getattr(node, 'aws_region', None),
-            aws_session_token=getattr(node, 'aws_session_token', None),
-            bedrock_auth_mode=getattr(node, 'bedrock_auth_mode', None),
-            health_check_url=getattr(node, 'health_check_url', None),
-            auto_cookie_refresh=getattr(node, 'auto_cookie_refresh', False),
-        )
+        # Perform health check with the secrets the node actually uses (its
+        # vault credential, or the columns on its own row)
+        is_healthy, error, updated_headers = await node_manager.health_check_node_row(node)
 
         # Persist refreshed WAF cookie if captured
         if updated_headers:
@@ -724,7 +801,11 @@ async def get_node_metrics(
                 "node_id": node_id,
                 "active_requests": 0,
                 "total_requests_today": 0,
-                "avg_response_time_ms": None
+                "avg_response_time_ms": None,
+                "total_requests": 0,
+                "error_count": 0,
+                "error_rate": 0.0,
+                "last_request_at": None,
             }
         
         return metrics
@@ -761,24 +842,7 @@ async def update_node_priorities(
         # Build response
         response_nodes = []
         for node in updated_nodes:
-            response_nodes.append(OllamaNodeResponse(
-                id=node.id,
-                name=node.name,
-                base_url=node.base_url,
-                api_key=node.api_key,
-                api_key_set=bool(node.api_key),
-                priority=node.priority,
-                weight=node.weight,
-                is_active=node.is_active,
-                node_type=node.node_type,
-                warmup_enabled=node.warmup_enabled,
-                auto_sync_enabled=node.auto_sync_enabled,
-                health_status=node.health_status,
-                last_health_check=node.last_health_check.isoformat() if node.last_health_check else None,
-                created_at=node.created_at.isoformat() if node.created_at else None,
-                updated_at=node.updated_at.isoformat() if node.updated_at else None,
-                auto_cookie_refresh=node.auto_cookie_refresh if node.auto_cookie_refresh is not None else False
-            ))
+            response_nodes.append(OllamaNodeResponse(**public_node_fields(node)))
 
         # Audit log
         audit_repo = AuditLogRepository(session)
@@ -902,17 +966,12 @@ async def _process_google_oauth_callback(node_id: int, code: str, state: str) ->
         except Exception as e:
             logger.warning(f"loadCodeAssist failed (account may lack Cloud Code API access): {e}")
 
-        # Update node with OAuth tokens and project_id (if any)
-        update_data: dict = {
-            "oauth_tokens": tokens,
-        }
-        if project_id:
-            update_data["project_id"] = project_id
-
-        updated_node = await repo.update(node_id, **update_data)
-
-        if not updated_node:
-            raise HTTPException(status_code=500, detail="Failed to update node with OAuth tokens")
+        # Store the tokens (and project_id, if any) where this node keeps
+        # them: in its vault credential, or on its own row.
+        await persist_oauth_tokens(
+            session, node, tokens, project_id=project_id,
+            email=user_email if user_email != "unknown" else None,
+        )
 
         # Audit log
         audit_repo = AuditLogRepository(session)
@@ -965,7 +1024,8 @@ async def google_refresh_token(
         if not node:
             raise HTTPException(status_code=404, detail=f"Node {node_id} not found")
 
-        if not node.oauth_tokens or not node.oauth_tokens.get("refresh_token"):
+        current_tokens = _resolved_secrets(node).oauth_tokens or {}
+        if not current_tokens.get("refresh_token"):
             raise HTTPException(status_code=400, detail="Node has no refresh_token")
 
         from app.config import get_settings
@@ -985,20 +1045,20 @@ async def google_refresh_token(
         manager = GoogleOAuthManager(client_id, client_secret, "")
 
         try:
-            new_tokens = await manager.refresh_access_token(node.oauth_tokens["refresh_token"])
+            new_tokens = await manager.refresh_access_token(current_tokens["refresh_token"])
         except Exception as e:
             logger.error(f"Token refresh failed: {e}")
             raise HTTPException(status_code=400, detail=f"Token refresh failed: {e}")
 
         # Merge new tokens into existing token dict
-        updated_tokens = dict(node.oauth_tokens)
+        updated_tokens = dict(current_tokens)
         updated_tokens["access_token"] = new_tokens["access_token"]
         updated_tokens["expires_in"] = new_tokens["expires_in"]
         updated_tokens["obtained_at"] = new_tokens["obtained_at"]
         if new_tokens.get("scope"):
             updated_tokens["scope"] = new_tokens["scope"]
 
-        await repo.update(node_id, oauth_tokens=updated_tokens)
+        await persist_oauth_tokens(session, node, updated_tokens)
 
         return {
             "success": True,
@@ -1032,7 +1092,9 @@ async def get_antigravity_quota(
                 detail="Quota is only available for antigravity nodes",
             )
 
-        if not node.oauth_tokens or not node.oauth_tokens.get("access_token"):
+        secrets = _resolved_secrets(node)
+        stored_tokens = secrets.oauth_tokens or {}
+        if not stored_tokens.get("access_token"):
             raise HTTPException(
                 status_code=400,
                 detail="Node has no Google OAuth tokens. Connect Google Auth first.",
@@ -1040,23 +1102,21 @@ async def get_antigravity_quota(
 
         from app.google_quota import fetch_antigravity_quota
 
-        tokens = dict(node.oauth_tokens)
+        tokens = dict(stored_tokens)
         try:
             quota_raw, resolved_project_id = await fetch_antigravity_quota(
                 tokens,
-                node.project_id,
+                secrets.project_id,
             )
         except Exception as exc:
             logger.error("[Quota] fetch failed for node %s: %s", node_id, exc)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        update_data: dict = {}
-        if tokens != node.oauth_tokens:
-            update_data["oauth_tokens"] = tokens
-        if resolved_project_id and resolved_project_id != node.project_id:
-            update_data["project_id"] = resolved_project_id
-        if update_data:
-            await repo.update(node_id, **update_data)
+        new_project_id = (
+            resolved_project_id if resolved_project_id and resolved_project_id != secrets.project_id else None
+        )
+        if tokens != stored_tokens or new_project_id:
+            await persist_oauth_tokens(session, node, tokens, project_id=new_project_id)
 
         quota = AntigravityQuotaData.model_validate(quota_raw)
 
@@ -1064,6 +1124,6 @@ async def get_antigravity_quota(
             success=True,
             node_id=node_id,
             node_name=node.name,
-            project_id=resolved_project_id or node.project_id,
+            project_id=resolved_project_id or secrets.project_id,
             quota=quota,
         )

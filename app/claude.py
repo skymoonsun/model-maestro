@@ -197,6 +197,53 @@ def _desktop_listing_entry(
     }
 
 
+# thinking.display values the upstream accepts; anything else is a 400.
+_THINKING_DISPLAY_VALUES = ("summarized", "omitted")
+
+_ANTHROPIC_ERROR_TYPES = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    413: "request_too_large",
+    422: "invalid_request_error",
+    429: "rate_limit_error",
+    503: "overloaded_error",
+    529: "overloaded_error",
+}
+
+
+def _upstream_thinking(thinking: Dict[str, Any]) -> Dict[str, Any]:
+    """The client's ``thinking`` block with ``display`` reduced to a value the upstream accepts."""
+    if "display" not in thinking or thinking["display"] in _THINKING_DISPLAY_VALUES:
+        return thinking
+    cleaned = {k: v for k, v in thinking.items() if k != "display"}
+    if thinking["display"] is not None:
+        cleaned["display"] = "summarized"
+    return cleaned
+
+
+def _anthropic_error_event(error: Any) -> str:
+    """An Anthropic ``error`` SSE event for an upstream (OpenAI-style) error object or message."""
+    if isinstance(error, dict):
+        message = str(error.get("message") or "upstream error")
+        code = error.get("code")
+    else:
+        message = str(error or "upstream error")
+        code = None
+    if code == "context_length_exceeded":
+        error_type = "invalid_request_error"
+    else:
+        try:
+            error_type = _ANTHROPIC_ERROR_TYPES.get(int(code), "api_error")
+        except (TypeError, ValueError):
+            error_type = "api_error"
+    return _anthropic_sse(
+        "error",
+        {"type": "error", "error": {"type": error_type, "message": message}},
+    )
+
+
 def _map_finish_reason(finish_reason: str | None) -> str:
     """Map OpenAI finish_reason to Anthropic stop_reason."""
     if finish_reason == "tool_calls":
@@ -459,7 +506,7 @@ async def claude_messages(
     # Thinking / reasoning mapping: Anthropic -> Ollama (+ pass-through for Antigravity)
     thinking = body.get("thinking")
     if thinking and isinstance(thinking, dict):
-        ollama_body["thinking"] = thinking
+        ollama_body["thinking"] = _upstream_thinking(thinking)
         if thinking.get("type") == "enabled":
             budget_tokens = thinking.get("budget_tokens", 16000)
             # Ollama expects reasoning_effort for kimi / thinking models
@@ -1132,6 +1179,13 @@ async def _handle_claude_streaming(
                         chunk_data = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
+
+                    # An upstream failure arrives as an error chunk with no
+                    # choices. Surface it; skipping it would end the stream as
+                    # an empty assistant message.
+                    if chunk_data.get("error") and not chunk_data.get("choices"):
+                        yield _anthropic_error_event(chunk_data["error"])
+                        return
 
                     # Accumulate token usage if present in stream chunk
                     if "usage" in chunk_data and chunk_data["usage"]:

@@ -176,3 +176,160 @@ class TestApplyToRequest:
         data = {"messages": [{"role": "user", "content": "hi"}]}
         out = self._run(svc.apply_to_request(data, model="real", user="alice"))
         assert out["messages"][0]["content"] == "USER_POLICY\n\nMODEL_POLICY"
+
+
+# ------------------------------------------------------------------ conditions
+
+def _when(source, op, value=None, key=None):
+    condition = {"source": source, "op": op}
+    if value is not None:
+        condition["value"] = value
+    if key is not None:
+        condition["key"] = key
+    return {"match": "all", "groups": [{"match": "all", "conditions": [condition]}]}
+
+
+def _conditional(scope_type, scope_value, prompt, conditions, priority=0):
+    return {**_p(scope_type, scope_value, prompt, priority), "conditions": conditions}
+
+
+class TestConditions:
+    """Conditions are a second filter after the scope match."""
+
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def _service_with(self, prompts, monkeypatch):
+        svc = S()
+
+        async def fake_get_active_prompts():
+            return prompts
+
+        monkeypatch.setattr(svc, "get_active_prompts", fake_get_active_prompts)
+        return svc
+
+    def _system_text(self, out):
+        first = out["messages"][0]
+        return first["content"] if first.get("role") == "system" else None
+
+    def _chat(self):
+        return {"messages": [{"role": "user", "content": "hi"}]}
+
+    def test_prompt_applies_when_its_conditions_hold(self, monkeypatch):
+        svc = self._service_with(
+            [_conditional("model", "real", "POLICY", _when("user", "equals", "alice"))], monkeypatch)
+
+        out = self._run(svc.apply_to_request(self._chat(), model="real", user="alice"))
+
+        assert self._system_text(out) == "POLICY"
+
+    def test_prompt_is_skipped_when_its_conditions_fail(self, monkeypatch):
+        svc = self._service_with(
+            [_conditional("model", "real", "POLICY", _when("user", "equals", "alice"))], monkeypatch)
+        data = self._chat()
+
+        out = self._run(svc.apply_to_request(data, model="real", user="bob"))
+
+        assert out is data
+
+    def test_a_failing_condition_removes_only_its_own_prompt(self, monkeypatch):
+        svc = self._service_with([
+            _conditional("model", "real", "ONLY-ALICE", _when("user", "equals", "alice"), priority=5),
+            _p("model", "real", "EVERYONE"),
+        ], monkeypatch)
+
+        out = self._run(svc.apply_to_request(self._chat(), model="real", user="bob"))
+
+        assert self._system_text(out) == "EVERYONE"
+
+    def test_header_condition_reads_the_client_headers_whatever_their_case(self, monkeypatch):
+        svc = self._service_with([
+            _conditional("model", "real", "HUMAN", _when("header", "equals", "human", key="x-persona")),
+        ], monkeypatch)
+
+        out = self._run(svc.apply_to_request(
+            self._chat(), model="real", client_headers={"X-Persona": "Human"}))
+
+        assert self._system_text(out) == "HUMAN"
+
+    def test_without_client_headers_only_not_exists_can_hold(self, monkeypatch):
+        svc = self._service_with([
+            _conditional("model", "real", "NEEDS-HEADER", _when("header", "equals", "human", key="x-persona")),
+            _conditional("model", "real", "NO-HEADER", _when("header", "not_exists", key="x-persona")),
+        ], monkeypatch)
+
+        out = self._run(svc.apply_to_request(self._chat(), model="real"))
+
+        assert self._system_text(out) == "NO-HEADER"
+
+    def test_conditions_see_the_group_node_mapping_and_model_of_the_request(self, monkeypatch):
+        svc = self._service_with([
+            _conditional("user", "alice", "IN-GROUP", _when("group", "equals", "fast-models")),
+            _conditional("user", "alice", "ON-NODE", _when("node", "equals", "trmix")),
+            _conditional("user", "alice", "VIA-MAPPING", _when("mapping", "contains", "qwen")),
+            _conditional("user", "alice", "OTHER-MODEL", _when("model", "equals", "llama3")),
+        ], monkeypatch)
+
+        out = self._run(svc.apply_to_request(
+            self._chat(), user="alice", group="fast-models", mapping="qwen-fast", model="qwen3:cloud",
+            node_name="main", node_code="trmix", node_id=7,
+        ))
+
+        assert self._system_text(out) == "IN-GROUP\n\nON-NODE\n\nVIA-MAPPING"
+
+    def test_prompt_cached_before_conditions_existed_is_unconditional(self, monkeypatch):
+        svc = self._service_with([_p("model", "real", "OLD")], monkeypatch)
+
+        out = self._run(svc.apply_to_request(self._chat(), model="real"))
+
+        assert self._system_text(out) == "OLD"
+
+    def test_a_condition_that_cannot_be_evaluated_skips_only_that_prompt(self, monkeypatch):
+        from app.services import prompt_conditions
+
+        real_evaluate = prompt_conditions.evaluate
+
+        def flaky(conditions, context):
+            if conditions.get("boom"):
+                raise RuntimeError("broken conditions")
+            return real_evaluate(conditions, context)
+
+        monkeypatch.setattr(prompt_conditions, "evaluate", flaky)
+        svc = self._service_with([
+            _conditional("model", "real", "BROKEN", {"boom": True, "groups": []}),
+            _p("model", "real", "FINE"),
+        ], monkeypatch)
+
+        out = self._run(svc.apply_to_request(self._chat(), model="real"))
+
+        assert self._system_text(out) == "FINE"
+
+    def test_conditions_are_loaded_with_the_prompts(self, monkeypatch):
+        import app.database as database
+        import app.repositories.system_prompt_repository as repository
+        from types import SimpleNamespace
+
+        conditions = _when("user", "equals", "alice")
+
+        class _Repo:
+            def __init__(self, session):
+                pass
+
+            async def get_all_active(self):
+                return [SimpleNamespace(scope_type="model", scope_value="real", prompt="P",
+                                        priority=3, conditions=conditions)]
+
+        class _Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(database, "async_session_maker", lambda: _Session())
+        monkeypatch.setattr(repository, "SystemPromptRepository", _Repo)
+
+        loaded = self._run(S()._load_from_db())
+
+        assert loaded == [{"scope_type": "model", "scope_value": "real", "prompt": "P",
+                           "priority": 3, "conditions": conditions}]

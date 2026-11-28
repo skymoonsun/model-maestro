@@ -233,6 +233,8 @@ function NodeCard({
                                 className={`text-[10px] px-1.5 py-0 ${
                                     node.node_type === 'vllm'
                                         ? 'bg-purple-500/10 text-purple-400 border-purple-500/30'
+                                        : node.node_type === 'openai'
+                                        ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
                                         : node.node_type === 'ollama'
                                         ? 'bg-blue-500/10 text-blue-400 border-blue-500/30'
                                         : node.node_type === 'antigravity'
@@ -244,7 +246,7 @@ function NodeCard({
                                         : ''
                                 }`}
                             >
-                                {node.node_type === 'vllm' ? 'vLLM' : node.node_type === 'ollama' ? 'Ollama' : node.node_type === 'antigravity' ? 'Antigravity' : node.node_type === 'bedrock' ? 'Bedrock' : node.node_type === 'cursor' ? 'Cursor' : node.node_type}
+                                {node.node_type === 'vllm' ? 'vLLM' : node.node_type === 'openai' ? 'OpenAI API' : node.node_type === 'ollama' ? 'Ollama' : node.node_type === 'antigravity' ? 'Antigravity' : node.node_type === 'bedrock' ? 'Bedrock' : node.node_type === 'cursor' ? 'Cursor' : node.node_type}
                             </Badge>
                             {node.code && (
                                 <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono text-cyan-400 border-cyan-400/30 bg-cyan-400/10">
@@ -408,7 +410,8 @@ function NodeCard({
                                         </SelectTrigger>
                                         <SelectContent>
                                             <SelectItem value="ollama">Ollama</SelectItem>
-                                            <SelectItem value="vllm">vLLM (OpenAI-compatible)</SelectItem>
+                                            <SelectItem value="vllm">vLLM (OpenAI-compatible, served under /v1)</SelectItem>
+                                            <SelectItem value="openai">OpenAI-compatible API (base URL = API root)</SelectItem>
                                             <SelectItem value="antigravity">Antigravity (Google v1internal)</SelectItem>
                                             <SelectItem value="bedrock">AWS Bedrock</SelectItem>
                                             <SelectItem value="cursor">Cursor AI</SelectItem>
@@ -638,7 +641,7 @@ function AddNodeDialog({ onSuccess }: { onSuccess: () => void }) {
                     <div>
                         <Label>Name</Label>
                         <Input
-                            placeholder={form.node_type === 'vllm' ? 'vllm-endpoint' : 'main-server'}
+                            placeholder={form.node_type === 'vllm' ? 'vllm-endpoint' : form.node_type === 'openai' ? 'openai' : 'main-server'}
                             value={form.name}
                             onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
                         />
@@ -647,7 +650,13 @@ function AddNodeDialog({ onSuccess }: { onSuccess: () => void }) {
                         <Label>Base URL</Label>
                         {form.node_type !== 'antigravity' && form.node_type !== 'bedrock' && form.node_type !== 'cursor' ? (
                             <Input
-                                placeholder={form.node_type === 'vllm' ? 'https://api.example.com/llm/model' : 'http://192.168.1.10:11434'}
+                                placeholder={
+                                    form.node_type === 'vllm'
+                                        ? 'https://api.example.com/llm/model'
+                                        : form.node_type === 'openai'
+                                        ? 'https://api.openai.com/v1'
+                                        : 'http://192.168.1.10:11434'
+                                }
                                 value={form.base_url}
                                 onChange={(e) => setForm((f) => ({ ...f, base_url: e.target.value }))}
                             />
@@ -728,7 +737,8 @@ function AddNodeDialog({ onSuccess }: { onSuccess: () => void }) {
                             <SelectTrigger><SelectValue /></SelectTrigger>
                             <SelectContent>
                                 <SelectItem value="ollama">Ollama</SelectItem>
-                                <SelectItem value="vllm">vLLM (OpenAI-compatible)</SelectItem>
+                                <SelectItem value="vllm">vLLM (OpenAI-compatible, served under /v1)</SelectItem>
+                                            <SelectItem value="openai">OpenAI-compatible API (base URL = API root)</SelectItem>
                                 <SelectItem value="antigravity">Antigravity (Google v1internal)</SelectItem>
                                 <SelectItem value="bedrock">AWS Bedrock</SelectItem>
                                 <SelectItem value="cursor">Cursor AI</SelectItem>

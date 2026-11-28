@@ -61,18 +61,19 @@ class ModelMappingRepository:
     async def update(
         self,
         display_name: str,
-        real_name: Optional[str] = None,
+        real_name: str,
+        new_real_name: Optional[str] = None,
         node_ids: Optional[List[int]] = None,
         context_length: Optional[int] = None,
         capabilities: Optional[List[str]] = None,
     ) -> Optional[ModelMapping]:
-        """Update an existing model mapping"""
-        mapping = await self.get_by_display_name(display_name)
+        """Update the mapping identified by ``display_name`` + ``real_name``"""
+        mapping = await self.get_by_display_name(display_name, real_name)
         if not mapping:
             return None
 
-        if real_name is not None:
-            mapping.real_name = real_name
+        if new_real_name is not None:
+            mapping.real_name = new_real_name
         if context_length is not None:
             mapping.context_length = context_length
         if capabilities is not None:
@@ -92,10 +93,13 @@ class ModelMappingRepository:
         context_length: Optional[int] = None,
         capabilities: Optional[List[str]] = None,
     ) -> Tuple[ModelMapping, bool]:
-        """Create or update a model mapping. Returns (mapping, is_new)"""
-        existing = await self.get_by_display_name(display_name)
+        """Create the ``display_name`` + ``real_name`` mapping or update it. Returns (mapping, is_new)
+
+        A display name can have several mappings; a new real name adds one
+        instead of replacing the existing mapping.
+        """
+        existing = await self.get_by_display_name(display_name, real_name)
         if existing:
-            existing.real_name = real_name
             if context_length is not None:
                 existing.context_length = context_length
             if capabilities is not None:
@@ -108,33 +112,56 @@ class ModelMappingRepository:
         mapping = await self.create(display_name, real_name, node_ids, context_length, capabilities)
         return mapping, True
 
-    async def get_by_display_name(self, display_name: str) -> Optional[ModelMapping]:
-        """Get mapping by display name"""
+    async def get_by_display_name(
+        self, display_name: str, real_name: Optional[str] = None
+    ) -> Optional[ModelMapping]:
+        """One mapping of a display name: the one with ``real_name``, or its first when not given"""
+        stmt = (
+            select(ModelMapping)
+            .options(selectinload(ModelMapping.nodes))
+            .where(ModelMapping.display_name == display_name)
+            .order_by(ModelMapping.id)
+            .limit(1)
+        )
+        if real_name is not None:
+            stmt = stmt.where(ModelMapping.real_name == real_name)
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def list_by_display_name(self, display_name: str) -> List[ModelMapping]:
+        """Every mapping of a display name, in creation order"""
         result = await self.session.execute(
             select(ModelMapping)
             .options(selectinload(ModelMapping.nodes))
             .where(ModelMapping.display_name == display_name)
+            .order_by(ModelMapping.id)
         )
-        return result.scalar_one_or_none()
+        return list(result.scalars().all())
 
     async def get_by_real_name(self, real_name: str) -> Optional[ModelMapping]:
-        """Get mapping by real name"""
+        """Get the first mapping with this real name"""
         result = await self.session.execute(
-            select(ModelMapping).where(ModelMapping.real_name == real_name)
+            select(ModelMapping)
+            .where(ModelMapping.real_name == real_name)
+            .order_by(ModelMapping.id)
+            .limit(1)
         )
         return result.scalar_one_or_none()
 
     async def list_all(self) -> List[ModelMapping]:
-        """List all mappings"""
+        """List all mappings, in creation order"""
         result = await self.session.execute(
-            select(ModelMapping).options(selectinload(ModelMapping.nodes))
+            select(ModelMapping).options(selectinload(ModelMapping.nodes)).order_by(ModelMapping.id)
         )
         return list(result.scalars().all())
 
     async def get_all_as_dict(self) -> Dict[str, str]:
-        """Get all mappings as dict {display_name: real_name}"""
+        """Get all mappings as dict {display_name: real_name} (first mapping of each display name)"""
         mappings = await self.list_all()
-        return {m.display_name: m.real_name for m in mappings}
+        out: Dict[str, str] = {}
+        for m in mappings:
+            out.setdefault(m.display_name, m.real_name)
+        return out
 
     async def get_reverse_dict(self) -> Dict[str, List[str]]:
         """Get all mappings as reverse dict {real_name: [display_name1, display_name2, ...]}"""
@@ -143,44 +170,65 @@ class ModelMappingRepository:
         for m in mappings:
             if m.real_name not in reverse_dict:
                 reverse_dict[m.real_name] = []
-            reverse_dict[m.real_name].append(m.display_name)
+            if m.display_name not in reverse_dict[m.real_name]:
+                reverse_dict[m.real_name].append(m.display_name)
         return reverse_dict
 
     async def get_context_lengths(self) -> Dict[str, int]:
         """Get all context lengths as dict {display_name: context_length}"""
         mappings = await self.list_all()
-        return {m.display_name: m.context_length for m in mappings if m.context_length}
+        out: Dict[str, int] = {}
+        for m in mappings:
+            if m.context_length:
+                out.setdefault(m.display_name, m.context_length)
+        return out
 
     async def get_capabilities_dict(self) -> Dict[str, List[str]]:
         """Get all capabilities as dict {display_name: capabilities}"""
         mappings = await self.list_all()
-        return {m.display_name: m.capabilities for m in mappings if m.capabilities}
+        out: Dict[str, List[str]] = {}
+        for m in mappings:
+            if m.capabilities:
+                out.setdefault(m.display_name, m.capabilities)
+        return out
 
-    async def update_capabilities(self, display_name: str, capabilities: List[str]) -> Optional[ModelMapping]:
-        """Update only capabilities for a model"""
-        mapping = await self.get_by_display_name(display_name)
-        if not mapping:
+    async def update_capabilities(
+        self, display_name: str, capabilities: List[str], real_name: Optional[str] = None
+    ) -> Optional[ModelMapping]:
+        """Set the capabilities of a display name.
+
+        Capabilities describe the model the client sees, so without
+        ``real_name`` every mapping of the display name is updated. Returns
+        the first updated mapping, or None when there is none.
+        """
+        mappings = await self.list_by_display_name(display_name)
+        if real_name is not None:
+            mappings = [m for m in mappings if m.real_name == real_name]
+        if not mappings:
             return None
-        mapping.capabilities = capabilities
+        for mapping in mappings:
+            mapping.capabilities = capabilities
         await self.session.commit()
-        await self.session.refresh(mapping)
-        return mapping
+        await self.session.refresh(mappings[0])
+        return mappings[0]
 
-    async def delete_by_display_name(self, display_name: str) -> bool:
-        """Delete mapping by display name"""
-        result = await self.session.execute(
-            delete(ModelMapping).where(ModelMapping.display_name == display_name)
-        )
+    async def delete_by_display_name(self, display_name: str, real_name: Optional[str] = None) -> bool:
+        """Delete one mapping of a display name, or all of them when ``real_name`` is not given"""
+        stmt = delete(ModelMapping).where(ModelMapping.display_name == display_name)
+        if real_name is not None:
+            stmt = stmt.where(ModelMapping.real_name == real_name)
+        result = await self.session.execute(stmt)
         await self.session.commit()
         return result.rowcount > 0
 
-    async def delete(self, display_name: str) -> bool:
+    async def delete(self, display_name: str, real_name: Optional[str] = None) -> bool:
         """Alias for delete_by_display_name"""
-        return await self.delete_by_display_name(display_name)
+        return await self.delete_by_display_name(display_name, real_name)
 
-    async def exists(self, display_name: str) -> bool:
-        """Check if mapping exists"""
-        result = await self.session.execute(
-            select(ModelMapping.id).where(ModelMapping.display_name == display_name)
-        )
-        return result.scalar_one_or_none() is not None
+    async def exists(self, display_name: str, real_name: Optional[str] = None) -> bool:
+        """Check if a mapping exists for the display name (and real name, when given)"""
+        stmt = select(ModelMapping.id).where(ModelMapping.display_name == display_name).limit(1)
+        if real_name is not None:
+            stmt = stmt.where(ModelMapping.real_name == real_name)
+        result = await self.session.execute(stmt)
+        return result.first() is not None

@@ -1,6 +1,6 @@
 """System prompt repository — data access for admin-defined system prompts."""
 
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -63,7 +63,10 @@ class SystemPromptRepository:
         priority: int = 0,
         is_active: bool = True,
         description: Optional[str] = None,
+        conditions: Optional[Dict[str, Any]] = None,
     ) -> SystemPrompt:
+        """Add a prompt. Flushes but does not commit: the caller records the
+        first version snapshot in the same transaction and commits both."""
         row = SystemPrompt(
             scope_type=scope_type,
             scope_value=scope_value,
@@ -71,19 +74,20 @@ class SystemPromptRepository:
             priority=priority,
             is_active=is_active,
             description=description,
+            conditions=conditions,
+            version=1,
         )
         self.session.add(row)
-        await self.session.commit()
-        await self.session.refresh(row)
+        await self.session.flush()
         return row
 
     async def update(self, row: SystemPrompt, **fields) -> SystemPrompt:
-        """Apply provided (non-None) fields and persist."""
+        """Apply provided (non-None) fields. Flushes but does not commit, so a
+        version snapshot can join the same transaction."""
         for key, value in fields.items():
             if value is not None and hasattr(row, key):
                 setattr(row, key, value)
-        await self.session.commit()
-        await self.session.refresh(row)
+        await self.session.flush()
         return row
 
     async def delete(self, row: SystemPrompt) -> None:

@@ -31,7 +31,20 @@ DEFAULT_SYSTEM_CONFIG = {
     "defaults.log_level": "INFO",
     "search.web_search_url": "https://ollama.com/api/web_search",
     "search.web_search_api_key": "",
+    # The provider pool (app/services/search_service.py): how long a provider
+    # is left alone after a failure, how long results are cached, and how
+    # long one provider may take.
+    "search.cooldown_rate_limit_sec": "900",
+    "search.cooldown_config_sec": "300",
+    "search.cooldown_transient_sec": "60",
+    "search.cache_ttl_sec": "600",
+    "search.provider_timeout_sec": "15",
     "claude.streaming_enabled": "false",
+    # Response cache (app/response_cache.py): off until an admin turns it on.
+    "cache.enabled": "false",
+    "cache.ttl_sec": "3600",
+    "cache.allow_nonzero_temperature": "false",
+    "cache.ungrouped_enabled": "false",
 }
 
 # Default ollama unsupported params
@@ -209,6 +222,7 @@ class ConfigManager:
             "search": {},
             "tunnel": {},
             "claude": {},
+            "cache": {},
             "ollama_unsupported_params": self.get_ollama_unsupported_params(),
         }
 

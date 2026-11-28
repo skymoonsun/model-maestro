@@ -23,8 +23,10 @@ import httpx
 import json
 
 from app.auth import get_current_user, check_model_access
-from app.proxy import ollama_proxy
-from app.config import get_settings, model_mapper, filter_tools_for_model, get_context_length_for_model
+from app.proxy import ollama_proxy, with_cache_headers
+from app.config import (
+    get_settings, model_mapper, model_group_manager, filter_tools_for_model, get_context_length_for_model,
+)
 from app.redis import RedisManager
 from app.models import (
     OllamaGenerateRequest,
@@ -39,10 +41,17 @@ from app.models import (
 )
 from app.admin import router as admin_router
 from app.admin_auth import router as admin_auth_router
+from app.auth_public import router as auth_public_router
+from app.me import router as me_router
 from app.admin_config import router as admin_config_router
 from app.admin_dashboard import router as admin_dashboard_router
 from app.admin_models import router as admin_models_router
 from app.admin_nodes import router as admin_nodes_router
+from app.admin_credentials import router as admin_credentials_router
+from app.admin_costs import router as admin_costs_router
+from app.admin_live import router as admin_live_router
+from app.admin_cache import router as admin_cache_router
+from app.admin_search import router as admin_search_router
 from app.admin_groups import router as admin_groups_router
 from app.admin_system_prompts import router as admin_system_prompts_router
 from app.openclaw import router as openclaw_router
@@ -148,7 +157,16 @@ class ErrorOnlyLogMiddleware(BaseHTTPMiddleware):
             token = auth[7:]
             try:
                 import jwt as _jwt
-                payload = _jwt.decode(token, settings.jwt_secret_key, algorithms=["HS256"])
+                # Same checks as UserManager.verify_token: signature only. User
+                # tokens carry aud="llm-api"; decoding without an audience (or
+                # with verification on) raises InvalidAudienceError and every
+                # failed request would be attributed to "anonymous".
+                payload = _jwt.decode(
+                    token,
+                    settings.jwt_secret_key,
+                    algorithms=["HS256"],
+                    options={"verify_exp": False, "verify_iss": False, "verify_aud": False},
+                )
                 return payload.get("sub")
             except Exception:
                 return None
@@ -192,6 +210,24 @@ class ErrorOnlyLogMiddleware(BaseHTTPMiddleware):
             return "ps"
         return url_path
 
+    # Only these prefixes are model traffic. Everything else (admin API, docs,
+    # health) must not reach user_activity_logs: those rows carry no model and
+    # would show up as "unknown" in Request Logs and the dashboard aggregates.
+    _LLM_PATH_PREFIXES = (
+        "/v1/", "/api/", "/claude/", "/codex/", "/cursor/",
+        "/openclaw/", "/grafana/", "/res/",
+    )
+    # Carve-outs inside /api/* that are not model traffic.
+    _NON_LLM_PATHS = ("/api/docs", "/api/redoc", "/api/openapi.json")
+
+    @classmethod
+    def _is_llm_request(cls, url_path: str) -> bool:
+        """True when the path is a model-serving endpoint (not admin/docs/health)."""
+        path = url_path.lower()
+        if any(path.startswith(p) for p in cls._NON_LLM_PATHS):
+            return False
+        return any(path.startswith(p) for p in cls._LLM_PATH_PREFIXES)
+
     def _emit(
         self,
         request: Request,
@@ -231,7 +267,11 @@ class ErrorOnlyLogMiddleware(BaseHTTPMiddleware):
         else:
             logger.warning("\n".join(msg_lines))
 
-        # Persist to Request Logs (async fire-and-forget)
+        # Persist to Request Logs (async fire-and-forget) — model traffic only.
+        # Other endpoints still get the server-log line above.
+        if not self._is_llm_request(str(request.url.path)):
+            return
+
         username = self._resolve_username_from_request(request)
         model_name = body_json.get("model") if body_json else None
         source = self._infer_source_from_request(request)
@@ -248,6 +288,9 @@ class ErrorOnlyLogMiddleware(BaseHTTPMiddleware):
                     error_message=detail or f"HTTP {status_code}",
                     source=source,
                     url_path=str(request.url.path),
+                    # A request refused before the proxy saw it still belongs to its group.
+                    model_group=model_name if (
+                        isinstance(model_name, str) and model_group_manager.is_group(model_name)) else None,
                 )
             )
         except Exception as e:
@@ -259,11 +302,18 @@ app.add_middleware(ErrorOnlyLogMiddleware)
 
 # Include admin routers (auth first - login has no auth)
 app.include_router(admin_auth_router)
+app.include_router(auth_public_router)
+app.include_router(me_router)
 app.include_router(admin_router)
 app.include_router(admin_config_router)
 app.include_router(admin_dashboard_router)
 app.include_router(admin_models_router)
 app.include_router(admin_nodes_router)
+app.include_router(admin_credentials_router)
+app.include_router(admin_costs_router)
+app.include_router(admin_live_router)
+app.include_router(admin_cache_router)
+app.include_router(admin_search_router)
 app.include_router(admin_groups_router)
 app.include_router(admin_system_prompts_router)
 app.include_router(openclaw_router)
@@ -371,6 +421,13 @@ async def startup_event():
             settings.google_redirect_uri,
         )
         logger.info("Google OAuth manager initialized")
+
+    # The first admin account, when there is none yet (ADMIN_USERNAME / ADMIN_PASSWORD).
+    try:
+        from app.services.account_service import seed_admin_user
+        await seed_admin_user()
+    except Exception as e:
+        logger.warning(f"Admin account check skipped (is the database migrated?): {e}")
 
     # Start background tasks
     from app.background_tasks import start_background_tasks
@@ -511,9 +568,31 @@ async def list_models(username: str = Depends(get_current_user)):
     return all_models_response
 
 
+# Headers that say nothing about the request itself, or carry a credential.
+_HEADERS_HIDDEN_FROM_CONDITIONS = frozenset({
+    'host', 'content-length', 'transfer-encoding', 'connection', 'accept-encoding',
+    'cookie', 'authorization', 'proxy-authorization',
+})
+
+
+def _condition_headers(http_request: Request) -> Dict[str, str]:
+    """The request's headers as system-prompt conditions may see them.
+
+    The native Ollama endpoints forward no client headers to the node; these
+    are handed to the proxy only so that a prompt's header conditions work
+    there too. Credentials are left out: a condition has no business matching
+    on a token.
+    """
+    return {
+        name: value for name, value in http_request.headers.items()
+        if name.lower() not in _HEADERS_HIDDEN_FROM_CONDITIONS
+    }
+
+
 @app.post("/api/generate", tags=["Ollama Native API"])
 async def generate(
     request: OllamaGenerateRequest,
+    http_request: Request,
     username: str = Depends(get_current_user)
 ):
     """
@@ -546,13 +625,15 @@ async def generate(
         stream=request.stream or False,
         username=username,
         source="Ollama Native",
-        url_path="/api/generate"
+        url_path="/api/generate",
+        condition_headers=_condition_headers(http_request),
     )
 
 
 @app.post("/api/chat", tags=["Ollama Native API"])
 async def chat(
     request: OllamaChatRequest,
+    http_request: Request,
     username: str = Depends(get_current_user)
 ):
     """
@@ -578,15 +659,16 @@ async def chat(
             detail="User has exceeded their request or token limit"
         )
     
-    return await ollama_proxy.proxy_request(
+    return with_cache_headers(await ollama_proxy.proxy_request(
         method="POST",
         endpoint="/api/chat",
         data=request.model_dump(exclude_none=True),
         stream=request.stream or False,
         username=username,
         source="Ollama Native",
-        url_path="/api/chat"
-    )
+        url_path="/api/chat",
+        condition_headers=_condition_headers(http_request),
+    ))
 
 
 @app.post("/api/embeddings", tags=["Ollama Native API"])
@@ -783,10 +865,28 @@ async def brave_search_mock(
     This behaves EXACTLY like Brave Search API (same URL, params, and response format)
     but runs Ollama's web search in the background.
     """
-    logger.info(f"User {username} requesting Brave Search mock with query: {q}")
+    # The query is the user's own business: its length is logged, not its text.
+    logger.info(f"User {username} requesting web search ({len(q)} chars, count={count})")
 
-    from app.services import config_manager
+    from app.services import config_manager, search_service
     await config_manager.ensure_loaded()
+
+    # A configured pool of providers (Admin > /admin/search) takes over. The
+    # single-address settings below remain for installations without one.
+    if await search_service.has_providers():
+        outcome = await search_service.search(q, count)
+        if outcome.provider is None:
+            raise HTTPException(status_code=503, detail=f"Web search is unavailable: {outcome.error}")
+        return {
+            "type": "search",
+            "query": {"original": q},
+            "web": {
+                "type": "search",
+                "results": [
+                    {"title": r.title, "url": r.url, "description": r.snippet} for r in outcome.results
+                ],
+            },
+        }
 
     web_search_url = config_manager.get("search.web_search_url", "https://ollama.com/api/web_search")
     web_search_api_key = config_manager.get("search.web_search_api_key", "")
@@ -1112,7 +1212,7 @@ async def openai_chat_completions(
     skip_headers = {'host', 'content-length', 'transfer-encoding', 'connection', 'accept-encoding', 'cookie', 'accept', 'content-type'}
     client_headers = {k: v for k, v in request.headers.items() if k.lower() not in skip_headers}
 
-    return await ollama_proxy.proxy_request(
+    return with_cache_headers(await ollama_proxy.proxy_request(
         method="POST",
         endpoint="/v1/chat/completions",
         data=data,
@@ -1121,7 +1221,7 @@ async def openai_chat_completions(
         client_headers=client_headers,
         source="OpenAI-Compatible",
         url_path="/v1/chat/completions"
-    )
+    ))
 
 
 # =============================================================================

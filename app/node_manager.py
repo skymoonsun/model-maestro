@@ -6,6 +6,18 @@ from typing import List, Dict, Any, Optional, Tuple
 from datetime import datetime
 import httpx
 
+from app.upstream_urls import compose_upstream_url, is_openai_compatible
+from app.model_metadata import context_length_from_openai_model, context_length_from_show
+from app.node_credentials import (
+    CredentialUnavailable,
+    headers_to_persist,
+    resolve_node_secrets,
+    routing_node_dict,
+    seal_routing_nodes,
+    unseal_routing_nodes,
+    upstream_auth_headers,
+)
+
 from app.repositories.node_repository import (
     NodeRepository,
     NodeModelRepository,
@@ -73,7 +85,7 @@ class NodeManager:
             base_url: Node base URL
             api_key: Optional API key
             timeout: Request timeout
-            node_type: 'ollama', 'vllm', 'antigravity', or 'bedrock'
+            node_type: 'ollama', 'vllm', 'openai', 'antigravity', 'bedrock' or 'cursor'
             headers: Optional custom headers
             oauth_tokens: Google OAuth tokens (for antigravity)
             project_id: Google project ID (for antigravity)
@@ -90,7 +102,11 @@ class NodeManager:
             if not oauth_tokens:
                 return False, "Missing OAuth tokens for antigravity node", None
             from app.google_proxy import health_check_antigravity
-            is_healthy, error = await health_check_antigravity(oauth_tokens, timeout=timeout)
+            # The check calls the API the node serves traffic through, and
+            # that call is tied to the node's project.
+            is_healthy, error = await health_check_antigravity(
+                oauth_tokens, timeout=timeout, project_id=project_id
+            )
             return is_healthy, error, None
 
         # Cursor nodes: simple Bearer API key health check
@@ -139,8 +155,8 @@ class NodeManager:
             # Use custom health check URL if provided, otherwise fall back to node type default
             if health_check_url:
                 health_url = health_check_url
-            elif node_type == 'vllm':
-                health_url = f"{base_url.rstrip('/')}/v1/models"
+            elif is_openai_compatible(node_type):
+                health_url = compose_upstream_url(base_url, "/v1/models", node_type)
             else:
                 health_url = f"{base_url.rstrip('/')}/api/tags"
 
@@ -190,6 +206,43 @@ class NodeManager:
             logger.error(f"Health check error for {base_url}: {e}")
             return False, str(e), None
 
+    async def health_check_node_row(
+        self,
+        node: Any,
+        timeout: float = 5.0,
+    ) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
+        """Health-check a node row with the secrets it actually uses.
+
+        Resolves the node's vault credential (or the columns on its own row),
+        runs ``health_check_node`` and returns ``(healthy, error,
+        headers_to_store)``. ``headers_to_store`` is what should be written to
+        ``nodes.headers`` when the check captured a refreshed WAF cookie —
+        without the credential's auth headers. A node whose credential is
+        disabled or unreadable is reported unhealthy without being called.
+        """
+        try:
+            secrets = resolve_node_secrets(node)
+        except CredentialUnavailable as exc:
+            return False, str(exc), None
+
+        node_headers = getattr(node, 'headers', None)
+        is_healthy, error, updated_headers = await self.health_check_node(
+            secrets.base_url or node.base_url,
+            secrets.bearer_key,
+            timeout=timeout,
+            node_type=getattr(node, 'node_type', 'ollama'),
+            headers=secrets.headers_for(node_headers),
+            oauth_tokens=secrets.oauth_tokens,
+            project_id=secrets.project_id,
+            aws_secret_key=secrets.aws_secret_access_key,
+            aws_region=secrets.aws_region,
+            aws_session_token=secrets.aws_session_token,
+            bedrock_auth_mode=getattr(node, 'bedrock_auth_mode', None),
+            health_check_url=getattr(node, 'health_check_url', None),
+            auto_cookie_refresh=getattr(node, 'auto_cookie_refresh', False),
+        )
+        return is_healthy, error, headers_to_persist(updated_headers, node_headers, secrets.auth_headers)
+
     async def discover_models_from_node(
         self,
         base_url: str,
@@ -212,7 +265,7 @@ class NodeManager:
             base_url: Node base URL
             api_key: Optional API key
             timeout: Request timeout
-            node_type: 'ollama', 'vllm', 'antigravity', or 'bedrock'
+            node_type: 'ollama', 'vllm', 'openai', 'antigravity', 'bedrock' or 'cursor'
             headers: Optional custom headers
             oauth_tokens: Google OAuth tokens (for antigravity)
             project_id: Google project ID (for antigravity)
@@ -273,8 +326,8 @@ class NodeManager:
                 request_headers["Authorization"] = f"Bearer {api_key}"
 
             # Use different discovery endpoint based on node type
-            if node_type == 'vllm':
-                discovery_url = f"{base_url.rstrip('/')}/v1/models"
+            if is_openai_compatible(node_type):
+                discovery_url = compose_upstream_url(base_url, "/v1/models", node_type)
             else:
                 discovery_url = f"{base_url.rstrip('/')}/api/tags"
 
@@ -308,7 +361,7 @@ class NodeManager:
                         if retry_response.status_code == 200:
                             data = retry_response.json()
                             result_models = []
-                            if node_type == 'vllm':
+                            if is_openai_compatible(node_type):
                                 models = data.get("data", [])
                                 for model in models:
                                     result_models.append({
@@ -317,7 +370,8 @@ class NodeManager:
                                         "digest": None,
                                         "modified_at": None,
                                         "details": {"max_model_len": model.get("max_model_len")},
-                                        "family": None
+                                        "family": None,
+                                        "context_length": context_length_from_openai_model(model),
                                     })
                             else:
                                 models = data.get("models", [])
@@ -339,8 +393,8 @@ class NodeManager:
             data = response.json()
             result_models = []
 
-            if node_type == 'vllm':
-                # vLLM returns {"object": "list", "data": [{"id": "model-name", ...}]}
+            if is_openai_compatible(node_type):
+                # OpenAI-compatible nodes return {"object": "list", "data": [{"id": "model-name", ...}]}
                 models = data.get("data", [])
                 for model in models:
                     result_models.append({
@@ -349,7 +403,8 @@ class NodeManager:
                         "digest": None,
                         "modified_at": None,
                         "details": {"max_model_len": model.get("max_model_len")},
-                        "family": None
+                        "family": None,
+                        "context_length": context_length_from_openai_model(model),
                     })
             else:
                 # Ollama returns {"models": [{"name": "...", ...}]}
@@ -393,26 +448,42 @@ class NodeManager:
         if not node:
             return {"success": False, "error": "Node not found"}
 
+        # Secrets come from the node's vault credential, or from its own row
+        # when it has none.
+        try:
+            secrets = resolve_node_secrets(node)
+        except CredentialUnavailable as exc:
+            await node_repo.update_health_status(node_id, "unhealthy", str(exc))
+            return {
+                "success": False,
+                "node_id": node_id,
+                "node_name": node.name,
+                "error": str(exc)
+            }
+
         # Discover models (is_available is preserved by upsert;
         # models removed from the node are NOT marked unavailable —
         # the admin may have intentionally disabled a model.)
+        node_headers = getattr(node, 'headers', None)
         success, models, error, updated_headers = await self.discover_models_from_node(
-            node.base_url,
-            node.api_key,
+            secrets.base_url or node.base_url,
+            secrets.bearer_key,
             node_type=getattr(node, 'node_type', 'ollama'),
-            headers=getattr(node, 'headers', None),
-            oauth_tokens=getattr(node, 'oauth_tokens', None),
-            project_id=getattr(node, 'project_id', None),
-            aws_secret_key=getattr(node, 'aws_secret_key', None),
-            aws_region=getattr(node, 'aws_region', None),
-            aws_session_token=getattr(node, 'aws_session_token', None),
+            headers=secrets.headers_for(node_headers),
+            oauth_tokens=secrets.oauth_tokens,
+            project_id=secrets.project_id,
+            aws_secret_key=secrets.aws_secret_access_key,
+            aws_region=secrets.aws_region,
+            aws_session_token=secrets.aws_session_token,
             bedrock_auth_mode=getattr(node, 'bedrock_auth_mode', None),
             auto_cookie_refresh=getattr(node, 'auto_cookie_refresh', False),
         )
 
-        # Persist refreshed WAF cookie if captured
-        if updated_headers:
-            await node_repo.update(node_id, headers=updated_headers)
+        # Persist refreshed WAF cookie if captured (never the credential's
+        # own auth headers, which were only laid over the node's for the call)
+        to_store = headers_to_persist(updated_headers, node_headers, secrets.auth_headers)
+        if to_store:
+            await node_repo.update(node_id, headers=to_store)
 
         if not success:
             # Update node health status
@@ -437,15 +508,26 @@ class NodeManager:
                 model_family=model_data.get("family"),
                 model_capabilities=model_data.get("details"),
                 digest=model_data.get("digest"),
-                modified_at=model_data.get("modified_at")
+                modified_at=model_data.get("modified_at"),
+                context_length=model_data.get("context_length"),
             )
             synced_models.append(model_data["name"])
 
         # Delete models that are no longer hosted on the node
         await model_repo.delete_stale_models(node_id, synced_models)
 
+        # An Ollama listing carries no context length or capabilities; ask
+        # /api/show for the models that still lack them.
+        if getattr(node, 'node_type', 'ollama') == 'ollama':
+            await self._backfill_ollama_metadata(session, node, secrets)
+
         # Invalidate cache (Redis + memory)
         await self.invalidate_cache()
+
+        # Context lengths / capabilities are served from the mapping
+        # manager's memory; let it see what this sync learned.
+        from app.config import model_mapper
+        await model_mapper.reload_node_metadata()
 
         return {
             "success": True,
@@ -456,6 +538,93 @@ class NodeManager:
             "total_models": len(synced_models)
         }
     
+    # /api/show calls made at once per node, and the number of consecutive
+    # transport failures after which the node is left alone for this round.
+    _BACKFILL_CONCURRENCY = 8
+    _BACKFILL_GIVE_UP = 5
+
+    async def _backfill_ollama_metadata(self, session, node: Any, secrets: Any) -> None:
+        """Fill in context length / capabilities of an Ollama node's models from ``/api/show``.
+
+        Only rows that still lack a value are asked about — asking for every
+        model on every sync would be dozens of requests per node — and rows
+        locked by an admin are never touched. The HTTP calls run concurrently;
+        the rows are updated afterwards, one by one (a session must not be
+        used concurrently).
+
+        Never raises: metadata is a convenience and must not fail a node sync.
+        """
+        from sqlalchemy import or_, select
+        from app.models_db import NodeModel
+
+        try:
+            rows = (await session.execute(
+                select(NodeModel).where(
+                    NodeModel.node_id == node.id,
+                    NodeModel.metadata_locked.is_(False),
+                    or_(NodeModel.context_length.is_(None), NodeModel.capabilities.is_(None)),
+                ).order_by(NodeModel.id)
+            )).scalars().all()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[NodeSync] metadata backfill query failed for node {node.id}: {e}")
+            return
+        if not rows:
+            return
+
+        base = (secrets.base_url or node.base_url or "").rstrip("/")
+        headers = upstream_auth_headers(
+            secrets.bearer_key, secrets.headers_for(getattr(node, 'headers', None))
+        )
+        client = await self.get_client()
+        gate = asyncio.Semaphore(self._BACKFILL_CONCURRENCY)
+        failures = 0
+
+        async def describe(model_name: str) -> Optional[Dict[str, Any]]:
+            nonlocal failures
+            async with gate:
+                if failures >= self._BACKFILL_GIVE_UP:
+                    return None
+                try:
+                    response = await client.post(
+                        f"{base}/api/show",
+                        json={"model": model_name, "name": model_name},
+                        headers=headers,
+                        timeout=15,
+                    )
+                except Exception:  # noqa: BLE001 — transport error: the node does not answer
+                    failures += 1
+                    return None
+                # The node answered, so it is alive — whatever it said.
+                failures = 0
+                if response.status_code >= 400:
+                    # This MODEL's problem (retired, broken file ...): it must
+                    # not count against the node, or a few dead models would
+                    # block the healthy ones next to them.
+                    return None
+                try:
+                    data = response.json()
+                except ValueError:
+                    return None
+                return data if isinstance(data, dict) else None
+
+        try:
+            answers = await asyncio.gather(*(describe(row.model_name) for row in rows))
+            filled = 0
+            for row, data in zip(rows, answers):
+                if not data:
+                    continue
+                context_length = context_length_from_show(data)
+                if context_length:
+                    row.context_length = context_length
+                capabilities = data.get("capabilities")
+                if isinstance(capabilities, list) and capabilities:
+                    row.capabilities = [str(c) for c in capabilities]
+                filled += 1
+            await session.commit()
+            logger.info(f"[NodeSync] node {node.id}: metadata read for {filled}/{len(rows)} models")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[NodeSync] metadata backfill failed for node {node.id}: {e}")
+
     async def _sync_node_with_own_session(self, node_id: int) -> Dict[str, Any]:
         """Sync a single node using its own DB session (safe for concurrent use)."""
         from app.database import async_session_maker
@@ -547,8 +716,9 @@ class NodeManager:
             try:
                 cached = await redis_manager.get(cache_key)
                 if cached:
-                    import json
-                    return json.loads(cached)
+                    cached_nodes = unseal_routing_nodes(cached)
+                    if cached_nodes is not None:
+                        return cached_nodes
             except Exception:
                 pass
 
@@ -568,11 +738,13 @@ class NodeManager:
             include_unavailable=include_unavailable,
         )
 
-        # Store in Redis for next time
+        # Store in Redis for next time. The dicts carry resolved secrets, so
+        # those fields are encrypted before they leave the process.
         if redis_manager:
             try:
-                import json
-                await redis_manager.set(cache_key, json.dumps(nodes), expire=CACHE_TTL["MODEL_NODES"])
+                await redis_manager.set(
+                    cache_key, seal_routing_nodes(nodes), expire=CACHE_TTL["MODEL_NODES"]
+                )
             except Exception:
                 pass
 
@@ -633,24 +805,16 @@ class NodeManager:
                 node_repo = NodeRepository(session)
                 nodes = await node_repo.list_active()
                 nodes = [n for n in nodes if getattr(n, 'node_type', 'ollama') not in ('antigravity', 'bedrock', 'cursor')]
-                return [
-                    {
-                        "node_id": node.id,
-                        "node_name": node.name,
-                        "base_url": node.base_url,
-                        "api_key": node.api_key,
-                        "node_type": getattr(node, 'node_type', 'ollama'),
-                        "priority": node.priority,
-                        "weight": node.weight,
-                        "health_status": node.health_status,
-                        "headers": node.headers,
-                        "oauth_tokens": node.oauth_tokens,
-                        "project_id": node.project_id,
-                        "scoped_models": node.scoped_models,
-                    }
-                    for node in nodes
-                    if node.health_status in ("healthy", "unknown")
-                ]
+                out: List[Dict[str, Any]] = []
+                for node in nodes:
+                    if node.health_status not in ("healthy", "unknown"):
+                        continue
+                    try:
+                        out.append(routing_node_dict(node))
+                    except CredentialUnavailable as exc:
+                        # One unusable credential must not empty the whole list.
+                        logger.error(f"[NodeManager] node {node.id} ({node.name}) skipped: {exc}")
+                return out
         except Exception as e:
             logger.error(f"[NodeManager] Error fetching active nodes: {e}")
             return []
@@ -692,13 +856,12 @@ class NodeManager:
             raise ValueError(f"Node {node_id} not found")
         
         client = await self.get_client()
-        request_headers = {}
-        if getattr(node, 'headers', None):
-            request_headers.update(node.headers)
-        if node.api_key:
-            request_headers["Authorization"] = f"Bearer {node.api_key}"
+        secrets = resolve_node_secrets(node)
+        request_headers = upstream_auth_headers(
+            secrets.bearer_key, secrets.headers_for(getattr(node, 'headers', None))
+        )
 
-        url = f"{node.base_url.rstrip('/')}/api/pull"
+        url = f"{(secrets.base_url or node.base_url).rstrip('/')}/api/pull"
 
         async with client.stream(
             "POST",

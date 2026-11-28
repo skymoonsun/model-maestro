@@ -55,7 +55,7 @@ class TestGroupFallbackUsesMemberOwnPreferredNodes:
         monkeypatch.setattr(p, "_rebind_body_to_node", fake_rebind)
         monkeypatch.setattr(p, "_should_model_group_failover", lambda *a: True)
         monkeypatch.setattr(p, "_get_413_fallback_model", lambda g, f: None)
-        monkeypatch.setattr(p, "_get_fallback_model", lambda g, f, t: "z-ai/glm-5.2")
+        monkeypatch.setattr(p, "_get_fallback_model", lambda g, f, t, needs_vision=False: "z-ai/glm-5.2")
 
         import app.proxy as proxy_module
         monkeypatch.setattr(

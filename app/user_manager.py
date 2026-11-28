@@ -171,7 +171,9 @@ class UserManager:
                 "token": user.token,
                 "created_at": user.created_at.isoformat() if user.created_at else None,
                 "updated_at": user.updated_at.isoformat() if user.updated_at else None,
-                "is_active": user.is_active
+                "is_active": user.is_active,
+                "role": user.role or "user",
+                "has_password": bool(user.hashed_password),
             }
     
     async def get_user_any(self, username: str) -> Optional[dict]:
@@ -188,7 +190,9 @@ class UserManager:
                 "token": user.token,
                 "created_at": user.created_at.isoformat() if user.created_at else None,
                 "updated_at": user.updated_at.isoformat() if user.updated_at else None,
-                "is_active": user.is_active
+                "is_active": user.is_active,
+                "role": user.role or "user",
+                "has_password": bool(user.hashed_password),
             }
     
     async def list_users(self, include_inactive: bool = False) -> List[dict]:
@@ -203,7 +207,9 @@ class UserManager:
                     "token": user.token,
                     "created_at": user.created_at.isoformat() if user.created_at else None,
                     "updated_at": user.updated_at.isoformat() if user.updated_at else None,
-                    "is_active": user.is_active
+                    "is_active": user.is_active,
+                    "role": user.role or "user",
+                    "has_password": bool(user.hashed_password),
                 }
                 for user in users
             ]
@@ -222,6 +228,12 @@ class UserManager:
                     await redis_manager.delete(CACHE_KEYS["USER_LIMIT"].format(username=username))
                     await redis_manager.delete(f"user_node_access:{username}")
                     await redis_manager.delete(f"user_node_model_access:{username}")
+                    # get_current_user trusts the cached token -> username entry
+                    # without re-checking is_active; drop it so a deactivated
+                    # user's token stops working immediately.
+                    user = await user_repo.get_by_username_any(username)
+                    if user is not None and user.token:
+                        await redis_manager.delete(f"token:{user.token}")
 
             return result
 

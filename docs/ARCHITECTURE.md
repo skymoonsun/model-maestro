@@ -89,6 +89,7 @@ Uses `httpx` (with HTTP/2 support) to forward requests to the selected Ollama no
 - **Request source detection**: Identifies the client (Cursor, Claude, OpenClaw, Grafana, Ollama Native, OpenAI-Compatible) for usage analytics
 - **Node prefix routing**: Parses `node:{code}:{model}` syntax to force direct node selection
 - **vLLM proxying**: Forwards `Authorization: Bearer` headers to vLLM nodes and handles OpenAI-compatible responses
+- **Ollama-native ↔ OpenAI bridge** (`app/ollama_openai_bridge.py`): `/api/chat` and the embedding endpoints routed to an `openai` / `vllm` node are sent to the node's OpenAI endpoint with a translated body, and the answer is translated back to Ollama's format (NDJSON when streaming). Decided per attempt, so failover can move between the two kinds of node.
 - Failover retries across nodes and model group members
 
 ### 6. Node Manager (`app/node_manager.py`)
@@ -234,8 +235,11 @@ model_mappings
 
 model_groups
 ├── name (PK)
-├── strategy
+├── strategy (round_robin | weighted | priority | flow | auto)
 ├── description
+├── flow_config (JSONB, the graph of the flow strategy)
+├── auto_rules (JSONB) + auto_max_input_tokens, auto_daily_request_cap
+├── content_categories (JSONB) + router_model (content / semantic routers of the flow)
 └── created_at
 
 model_group_members
@@ -248,12 +252,12 @@ model_group_members
 ├── capability_tags (JSONB)
 └── created_at
 
-ollama_nodes
+nodes
 ├── id (PK)
 ├── name
 ├── base_url
 ├── api_key
-├── node_type (ollama | vllm)
+├── node_type (ollama | vllm | openai | antigravity | bedrock | cursor)
 ├── code (unique, nullable)
 ├── priority
 ├── weight
@@ -296,7 +300,30 @@ user_activity_logs
 ├── total_tokens
 ├── source (Cursor, Claude, OpenClaw, Grafana, etc.)
 ├── url_path
+├── model_group (the group the request was addressed to)
+├── node_id (FK nodes, the node that served it)
+├── cached_tokens, cost_usd, price_input_per_1m, price_output_per_1m, billing_mode
+├── cache_status, cost_saved_usd (response cache)
+├── trace_id (exported trace, when tracing is on)
 └── created_at
+
+model_prices
+├── id (PK)
+├── provider_key + model_key (unique)
+├── input_per_1m, output_per_1m, cache_read_per_1m, cache_write_per_1m (USD)
+├── billing_mode (usage | flat | local)
+└── source (manual | catalog host)
+
+model_price_bindings
+├── node_id (FK) + model_name (unique)
+└── price_id (FK model_prices)
+
+search_providers
+├── name (unique), kind (ollama | searxng | brave), base_url
+├── api_key_encrypted
+├── priority, is_active
+├── daily_cap, monthly_cap, usage_day(+count), usage_month(+count)
+└── health_status, last_error, last_used_at
 
 audit_logs
 ├── id (PK)
@@ -328,6 +355,7 @@ audit_logs
 4. **Model Access Control**: Users can only access models explicitly assigned to them (or all models if `has_all_models=true`).
 5. **Rate Limiting**: Per-user daily request and token limits can be configured.
 6. **vLLM Auth Forwarding**: For vLLM nodes, the proxy forwards `Authorization: Bearer <api_key>` headers using the node's stored `api_key`.
+7. **Credential Vault**: A provider key can be stored once in the `credentials` table, encrypted with Fernet (`app/crypto.py`; key from `CREDENTIAL_ENCRYPTION_KEY`, else `JWT_SECRET_KEY`), and attached to nodes through `nodes.credential_id`. `app/node_credentials.py` is the single place that resolves which secrets a node uses — its credential, or the columns on its own row when it has none. Secrets are write-only through `/admin/credentials`, and the node lists cached in Redis have their secret fields encrypted.
 
 ---
 

@@ -24,21 +24,220 @@ except ImportError:
             return _json_lib.dumps(obj, ensure_ascii=False, indent=2).encode('utf-8')
         return _json_lib.dumps(obj, ensure_ascii=False).encode('utf-8')
 
+import asyncio
 import json
 import logging
 import re
+from contextvars import ContextVar
+from urllib.parse import urlparse
 import time
 import uuid
 import xml.etree.ElementTree as ET
 from fastapi import HTTPException, Depends
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import get_settings, model_mapper, model_group_manager, get_context_length_for_model
 from app.user_manager import user_manager
 from app.auth import get_current_user
 from app.google_proxy import proxy_antigravity_request
+from app.services import attempt_trail, live_events, request_trace
+from app import auto_model, flow_routing, internal_calls, request_facts, response_cache, routing_trace
+from app.node_credentials import CredentialUnavailable, resolve_node_secrets, routing_node_dict
+from app.ollama_openai_bridge import (
+    OpenAIStreamToOllama,
+    is_bridged,
+    is_embed_endpoint,
+    ollama_chat_to_openai,
+    ollama_embed_to_openai,
+    openai_completion_to_ollama,
+    openai_embed_to_ollama,
+)
+from app.upstream_urls import (
+    base_url_from_request_url,
+    compose_upstream_url as _compose_upstream_url,
+    is_openai_compatible,
+    norm_base_for_match,
+    same_base,
+)
+
+
+def _node_provider_label(node_type: Optional[str]) -> str:
+    """Short provider name for log lines."""
+    return {"vllm": "vLLM", "openai": "OpenAI"}.get(node_type or "", "Ollama")
 
 logger = logging.getLogger(__name__)
+
+# May this request fall back to another member of its model group? Only when
+# it was addressed to the GROUP name. A client that asks for a model by name
+# asked for that model; because the model happens to be a group member it must
+# not be silently answered by another (often far more expensive) one. Node
+# retry — the same model on another node — is always allowed. Defaults to True
+# so paths that never set it keep the group behaviour.
+_group_fallback_ok_ctx: ContextVar[bool] = ContextVar("maestro_group_fallback_ok", default=True)
+
+# Prefixes this gateway puts in front of an upstream error. When a node points
+# at another gateway they stack up ("Ollama error: Ollama error: ...").
+_NESTED_ERROR_PREFIXES = ("Ollama error: ", "Upstream error: ")
+
+
+def _upstream_error_message(text: Any) -> str:
+    """The readable message inside an upstream error body.
+
+    - OpenAI / Anthropic: ``{"error": {"message": ...}}`` or ``{"error": "..."}``
+    - Another gateway / FastAPI app: ``{"detail": "Ollama error: ..."}``. Left
+      as raw JSON the message nested into itself
+      (``Ollama error: {"detail":"Ollama error: ..."}``); inner prefixes are
+      stripped too.
+    """
+    if isinstance(text, (bytes, bytearray)):
+        text = text.decode("utf-8", errors="replace")
+    msg = "" if text is None else str(text)
+    try:
+        err_json = json.loads(msg)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        err_json = None
+    if isinstance(err_json, dict):
+        err = err_json.get("error")
+        if isinstance(err, dict) and isinstance(err.get("message"), str):
+            msg = err["message"]
+        elif isinstance(err, str):
+            msg = err
+        elif isinstance(err_json.get("detail"), str):
+            msg = err_json["detail"]
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _NESTED_ERROR_PREFIXES:
+            if msg.startswith(prefix):
+                msg, changed = msg[len(prefix):], True
+    return msg
+
+
+# max_tokens injected for OpenAI-compatible nodes when the client sends none
+# (vLLM fails with "0 output tokens" on long inputs otherwise). Anthropic's
+# OpenAI-compatible endpoint needs more: thinking is ON by default there and
+# is NOT returned in the response, so a 4096 budget is spent on invisible
+# thinking and the answer ends empty with finish_reason "length". 16000 leaves
+# room for thinking plus the answer while staying under the ~21k threshold
+# above which Anthropic rejects long non-streaming requests.
+DEFAULT_MAX_TOKENS = 4096
+ANTHROPIC_DEFAULT_MAX_TOKENS = 16000
+
+
+def _default_max_tokens(base_url: Optional[str]) -> int:
+    """The max_tokens to inject when the client sets no limit (depends on the node)."""
+    host = (urlparse(base_url).hostname or "").lower() if base_url else ""
+    if host == "anthropic.com" or host.endswith(".anthropic.com"):
+        return ANTHROPIC_DEFAULT_MAX_TOKENS
+    return DEFAULT_MAX_TOKENS
+
+
+def with_cache_headers(result: Any) -> Any:
+    """A plain answer that came from the response cache, as a response that says so.
+
+    ``proxy_request`` returns a plain answer as a dict, which cannot carry
+    headers. An endpoint that hands the answer straight to the client passes
+    it through here; anything else comes back untouched.
+    """
+    headers = request_facts.get("cache_headers")
+    if headers and isinstance(result, dict):
+        return JSONResponse(content=result, headers=headers)
+    return result
+
+
+# Native endpoints whose requests are model traffic (every /v1 POST is).
+_LIVE_NATIVE_ENDPOINTS = ("/api/chat", "/api/generate", "/api/embed", "/api/embeddings")
+
+
+def _strip_internal_for_wire(data: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Copy of the request body without proxy-internal keys (the ``_`` prefix convention).
+
+    Routing stashes its own state on the body (``_preferred_node_ids`` ...).
+    None of it may be serialized into the request sent to a provider.
+    """
+    if not isinstance(data, dict):
+        return data
+    return {key: value for key, value in data.items() if not (isinstance(key, str) and key.startswith("_"))}
+
+
+def _strip_node_specific_params(
+    data: Optional[Dict[str, Any]], node_type: str, base_url: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Copy of the request body without parameters the destination node type rejects.
+
+    Applied per attempt, on the body about to be sent: the body kept for
+    failover stays complete, so a later attempt on a different node type is
+    adapted from the original, not from an already-stripped copy.
+    """
+    if not isinstance(data, dict):
+        return data
+
+    data = data.copy()
+    if node_type in ('openai', 'vllm'):
+        # Ollama-only parameters.
+        data.pop('keep_alive', None)
+        # Adaptive thinking is an Anthropic Messages API concept; OpenAI-compatible
+        # endpoints (Anthropic's own included) reject it.
+        thinking = data.get('thinking')
+        if isinstance(thinking, dict) and thinking.get('type') == 'adaptive':
+            data.pop('thinking', None)
+        if isinstance(data.get('options'), dict):
+            # New dict: the copy above is shallow.
+            data['options'] = {k: v for k, v in data['options'].items() if k not in ('num_ctx', 'num_gpu', 'num_thread')}
+            if not data['options']:
+                data.pop('options', None)
+
+        # NVIDIA NIM endpoints are very strict about params (Kilo-Org/kilocode#9652).
+        is_nvidia = base_url and ('nvidia.com' in base_url or 'integrate.api.nvidia.com' in base_url)
+        if is_nvidia:
+            nvidia_unsupported = ('tools', 'tool_choice', 'stream_options', 'presence_penalty',
+                                  'frequency_penalty', 'logit_bias', 'logprobs', 'top_logprobs',
+                                  'response_format', 'parallel_tool_calls', 'store', 'metadata',
+                                  'prediction', 'modalities', 'audio', 'service_tier', 'user')
+            for k in nvidia_unsupported:
+                data.pop(k, None)
+            data.pop('options', None)
+
+    return data
+
+
+def _stream_error_frames(
+    error_response: Dict[str, Any],
+    is_openai_endpoint: bool,
+    model: Optional[str] = None,
+) -> List[bytes]:
+    """Frame a terminal stream error for the protocol the client actually speaks.
+
+    ``/v1/*`` clients read SSE (``data: {...}`` + ``[DONE]``). ``/api/*``
+    clients read NDJSON and run ``json.loads`` on EVERY line — an SSE frame
+    there fails to parse and is silently skipped, so the caller sees an empty
+    answer and no error. Ollama's own shape puts the message in a top-level
+    ``error`` key, which those clients raise on.
+
+    Every terminal stream error must be framed here; the attempted path is
+    appended to the message when there was more than one attempt.
+    """
+    error_response = attempt_trail.annotate_error_body(error_response)
+    if is_openai_endpoint:
+        return [
+            b'data: ' + _json_dumps(error_response) + b'\n\n',
+            b'data: [DONE]\n\n',
+        ]
+
+    from datetime import datetime, timezone
+
+    err = error_response.get("error") or {}
+    payload = {
+        "model": model or "unknown",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "error": err.get("message") or "upstream error",
+        "done": True,
+    }
+    return [_json_dumps(payload) + b'\n']
+
+# A flow's self-loop may ask for a pause before a member is retried. The
+# request is waiting on it, so the pause is capped however it was configured.
+FLOW_MAX_RETRY_DELAY_SEC = 10.0
 
 # Default maximum retries for failover (will try all fallback members in group).
 # A model group can override this via ModelGroup.max_failover_retries; see
@@ -72,7 +271,29 @@ _CLIENT_HEADERS_BLOCKED_FOR_UPSTREAM = frozenset({
     "x-cluster-client-ip",
     "x-original-forwarded-for",
     "fastly-client-ip",
+    # Browser-only request context. Meaningless to an LLM upstream, and a
+    # request that claims a browser Origin from a server IP trips upstream WAFs.
+    "origin",
+    "referer",
+    "priority",
+    "dnt",
+    # The client's word to the gateway's own response cache.
+    "x-maestro-cache",
 })
+
+# Header families blocked by prefix: browser fetch metadata / client hints,
+# and agent-internal metadata (Kilo Code and similar) that must not leak upstream.
+_CLIENT_HEADER_PREFIXES_BLOCKED_FOR_UPSTREAM = ("sec-fetch-", "sec-ch-", "x-kilo-", "x-agent-")
+
+
+def _client_headers_for_upstream(client_headers: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """The subset of the client's request headers that may be forwarded to a node."""
+    return {
+        name: value
+        for name, value in (client_headers or {}).items()
+        if name.lower() not in _CLIENT_HEADERS_BLOCKED_FOR_UPSTREAM
+        and not name.lower().startswith(_CLIENT_HEADER_PREFIXES_BLOCKED_FOR_UPSTREAM)
+    }
 
 
 # Streaming activity tracker — background tasks check this to avoid interrupting streams
@@ -841,7 +1062,7 @@ def parse_deepseek_tool_calls(content: str) -> Tuple[str, List[Dict[str, Any]], 
                 # Try JSON parse on the value
                 try:
                     elem_value = _json_loads(elem_value)
-                except (or_json_decode_error, ValueError):
+                except (_json_decode_error, ValueError):
                     pass
 
                 if tag_name == 'parameter' and name_attr:
@@ -1026,9 +1247,9 @@ class OllamaProxy:
     
     # HTTP status codes that should trigger a retry on another node
     # (model might be available on a different node)
-    NODE_RETRYABLE_STATUS_CODES = {400, 404, 408, 413, 423, 429, 500, 502, 503, 504}
+    NODE_RETRYABLE_STATUS_CODES = {400, 402, 404, 408, 413, 423, 429, 500, 502, 503, 504}
     # Upstream errors that trigger the next member in a model group (after node retry)
-    MODEL_GROUP_FAILOVER_STATUS_CODES = frozenset({404, 408, 413, 429, 500, 502, 503, 504})
+    MODEL_GROUP_FAILOVER_STATUS_CODES = frozenset({402, 404, 405, 408, 413, 429, 500, 502, 503, 504})
 
     _CHAT_COMPLETION_ENDPOINTS = (
         "/v1/chat/completions",
@@ -1038,9 +1259,12 @@ class OllamaProxy:
 
     @staticmethod
     def _base_url_from_request_url(request_url: str, endpoint: str, fallback: str = "") -> str:
-        if endpoint and endpoint in request_url:
-            return request_url.rsplit(endpoint, 1)[0]
-        return fallback
+        """Recover the node's base from a composed upstream URL.
+
+        May lack the base's trailing version segment — compare with
+        ``same_base``, never ``==`` (see app/upstream_urls.py).
+        """
+        return base_url_from_request_url(request_url, endpoint, fallback)
 
     @staticmethod
     def _sse_error_code_from_chunk(chunk: bytes) -> Optional[int]:
@@ -1065,6 +1289,65 @@ class OllamaProxy:
             pass
         return None
 
+    @staticmethod
+    def _with_response_model(chunk: Any, response_model: str) -> Any:
+        """An SSE chunk with the ``model`` of its JSON payload(s) replaced.
+
+        Chunks that are not ``data: {...}`` frames carrying a ``model`` (the
+        ``[DONE]`` marker, comments, anything unparsable) are returned as they are.
+        """
+        try:
+            text = chunk.decode("utf-8") if isinstance(chunk, (bytes, bytearray)) else chunk
+            if not isinstance(text, str) or '"model"' not in text:
+                return chunk
+            frames = []
+            changed = False
+            for frame in text.split("\n\n"):
+                stripped = frame.strip()
+                if stripped.startswith("data: ") and stripped != "data: [DONE]":
+                    payload = _json_loads(stripped[6:])
+                    if isinstance(payload, dict) and "model" in payload:
+                        payload["model"] = response_model
+                        frame = "data: " + _json_dumps(payload).decode("utf-8")
+                        changed = True
+                frames.append(frame)
+            if not changed:
+                return chunk
+            rewritten = "\n\n".join(frames)
+            return rewritten.encode("utf-8") if isinstance(chunk, (bytes, bytearray)) else rewritten
+        except Exception:  # noqa: BLE001 — never break a stream over a cosmetic field
+            return chunk
+
+    @staticmethod
+    def _usage_from_sse_chunk(chunk: bytes) -> Optional[Dict[str, int]]:
+        """Extract OpenAI-style token ``usage`` from an SSE chunk, if present.
+
+        Specialized providers (Bedrock / Cursor / Antigravity) report token
+        counts in a final ``usage`` chunk; reading it lets their streamed
+        requests be logged with real totals, like the generic upstream path.
+        """
+        try:
+            text = chunk.decode("utf-8", errors="replace")
+            for line in text.split("\n"):
+                line = line.strip()
+                if not line.startswith("data: ") or line == "data: [DONE]":
+                    continue
+                payload = _json_loads(line[6:])
+                if not isinstance(payload, dict):
+                    continue
+                usage = payload.get("usage")
+                if isinstance(usage, dict) and (
+                    usage.get("prompt_tokens") or usage.get("completion_tokens") or usage.get("total_tokens")
+                ):
+                    request_facts.note_usage(usage)
+                    return {
+                        "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
+                        "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
+                    }
+        except (_json_decode_error, TypeError, ValueError):
+            pass
+        return None
+
     def _should_model_group_failover(
         self,
         status_code: int,
@@ -1072,11 +1355,88 @@ class OllamaProxy:
         attempt: int,
     ) -> bool:
         max_retries = model_group_manager.get_max_failover_retries(original_group, DEFAULT_MAX_FAILOVER_RETRIES)
-        return (
-            bool(original_group)
-            and attempt < max_retries
-            and status_code in self.MODEL_GROUP_FAILOVER_STATUS_CODES
+        if not (bool(original_group) and attempt < max_retries):
+            return False
+        if status_code in self.MODEL_GROUP_FAILOVER_STATUS_CODES:
+            return True
+        # A flow group also fails over on every status its status edges name
+        # (an edge without codes names them all).
+        if flow_routing.handles_status(model_group_manager.get_flow(original_group), status_code):
+            return True
+        # 400/401/403 that belongs to the ACCOUNT (out of credit, quota,
+        # billing): the request is fine and another member / provider can
+        # answer it. Anthropic, for one, answers 400 when credit runs out.
+        if attempt_trail.last_failure_is_account_level():
+            logger.info(
+                f"[FAILOVER] {status_code} is an account-level failure (credit/quota/billing) "
+                f"— treating it as failover-eligible for group '{original_group}'"
+            )
+            return True
+        return False
+
+    async def _enforce_auto_limits(
+        self, username: Optional[str], model_name: Optional[str], data: Optional[Dict[str, Any]]
+    ) -> None:
+        """Apply the limits of a group on the auto strategy, before a node is chosen.
+
+        Raises:
+            HTTPException: 413 when the request's estimated input is over the
+                group's ceiling, 429 when the user has used up the group's
+                daily number of requests. An oversized request is refused
+                first, so it does not use up the daily allowance.
+        """
+        limits = model_group_manager.get_auto_limits(model_name)
+        if not limits:
+            return
+        ceiling = limits["max_input_tokens"]
+        if ceiling:
+            estimated = auto_model.estimate_input_tokens(data)
+            if estimated > ceiling:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Input is too large for '{model_name}' (~{estimated} tokens, limit {ceiling}).",
+                )
+        cap = limits["daily_request_cap"]
+        if cap and username and not await auto_model.within_daily_cap(username, model_name, cap):
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily request limit reached for '{model_name}' ({cap}/day).",
+            )
+
+    async def _flow_next_member(
+        self,
+        original_group: Optional[str],
+        current_data: Optional[Dict[str, Any]],
+        status_code: int,
+        failed_base_url: Optional[str],
+    ) -> Tuple[Optional[str], bool]:
+        """Ask the group's flow who is next after a failure.
+
+        Returns ``(model, decided)``. ``decided`` is False when the request is
+        not the flow's to fail over (the group has no flow, or the request was
+        not picked through it): the caller then uses the group's ordinary
+        fallback. When it is True the flow's answer is final — ``model`` is
+        the member to try, or None when the flow gives up, in which case no
+        other member is tried either.
+        """
+        flow = model_group_manager.get_flow(original_group)
+        if flow is None or not isinstance(current_data, dict):
+            return None, False
+        failed_node_id = None
+        if failed_base_url:
+            try:
+                failed_node_id = await self._resolve_node_id_by_url(failed_base_url)
+            except Exception:  # noqa: BLE001 — node-scoped edges then simply do not match
+                failed_node_id = None
+        step = await flow_routing.next_step(
+            original_group, flow, current_data, status_code,
+            failed_node_id if isinstance(failed_node_id, int) else None, model_group_manager,
         )
+        if not step.handled:
+            return None, False
+        if step.model and step.delay_sec > 0:
+            await asyncio.sleep(min(step.delay_sec, FLOW_MAX_RETRY_DELAY_SEC))
+        return step.model, True
 
     async def _apply_model_group_fallback(
         self,
@@ -1095,34 +1455,61 @@ class OllamaProxy:
         routing_catalog_names: Optional[List[str]],
         status_code: int,
         attempt: int,
+        needs_vision: bool = False,
+        failed_base_url: Optional[str] = None,
     ) -> Optional[Tuple[Dict[str, Any], str, Optional[str], Optional[Dict[str, Any]], str, Optional[List[int]]]]:
-        """Try the next model group member. Returns updated routing state or None."""
+        """Try the next model group member. Returns updated routing state or None.
+
+        For a request that was picked through the group's flow, the flow
+        decides who is next (see ``_flow_next_member``); otherwise the group's
+        fallback order does.
+        """
+        if not _group_fallback_ok_ctx.get():
+            if original_group:
+                logger.info(
+                    f"[FAILOVER] '{failed_for_group}' was requested directly (not via group "
+                    f"'{original_group}') — no fallback to other group members"
+                )
+            return None
         if not self._should_model_group_failover(status_code, original_group, attempt):
             return None
 
-        fallback_model = None
-        if status_code == 413:
-            fallback_model = self._get_413_fallback_model(original_group, failed_for_group)
-            if fallback_model and fallback_model not in tried_models:
+        fallback_model, flow_decided = await self._flow_next_member(
+            original_group, current_data, status_code, failed_base_url,
+        )
+        if flow_decided:
+            # The flow's answer is final. It may name the member that just
+            # failed (a retry), so the tried-models guard does not apply.
+            if not fallback_model:
                 logger.warning(
-                    f"[FAILOVER-413] Using 413-specific fallback: {fallback_model}"
+                    f"[FAILOVER] Flow of group '{original_group}' has nowhere left to go "
+                    f"after {failed_for_group} ({status_code})"
                 )
+                return None
+        else:
+            if status_code == 413:
+                fallback_model = self._get_413_fallback_model(original_group, failed_for_group)
+                if fallback_model and fallback_model not in tried_models:
+                    logger.warning(
+                        f"[FAILOVER-413] Using 413-specific fallback: {fallback_model}"
+                    )
 
-        if not fallback_model:
-            fallback_model = self._get_fallback_model(original_group, failed_for_group, tried_models)
+            if not fallback_model:
+                fallback_model = self._get_fallback_model(original_group, failed_for_group, tried_models, needs_vision)
 
-        if not fallback_model or fallback_model in tried_models:
-            logger.warning(
-                f"[FAILOVER] No remaining members in group '{original_group}' "
-                f"(failed={failed_for_group}, tried={sorted(tried_models)})"
-            )
-            return None
+            if not fallback_model or fallback_model in tried_models:
+                logger.warning(
+                    f"[FAILOVER] No remaining members in group '{original_group}' "
+                    f"(failed={failed_for_group}, tried={sorted(tried_models)})"
+                )
+                return None
 
         if status_code != 413:
             logger.warning(
                 f"[FAILOVER] Error {status_code}, trying fallback model: {fallback_model}"
             )
         tried_models.add(fallback_model)
+        await live_events.update_current(model=fallback_model)
 
         current_data = current_data.copy()
         current_data["model"] = fallback_model
@@ -1143,8 +1530,11 @@ class OllamaProxy:
         # which can include nodes that only host a DIFFERENT member (e.g. an
         # Antigravity node hosting an unrelated Claude member), guaranteed to 404.
         # Fetch this specific member's own routing hints, same as the initial pick.
+        # A member that is itself a group was resolved through the child group
+        # above and already carries the child member's hints; the parent link's
+        # own nodes must not replace them.
         fallback_member = model_group_manager.get_member_by_display_name(original_group, fallback_model)
-        if fallback_member:
+        if fallback_member and not model_group_manager.is_group(fallback_model):
             member_pids = model_group_manager.preferred_node_ids_for_member(fallback_member)
             if member_pids:
                 current_data["_preferred_node_ids"] = member_pids
@@ -1182,7 +1572,16 @@ class OllamaProxy:
 
         tried_nodes.clear()
         tried_nodes.add(new_base_url)
-        current_url = f"{new_base_url}{endpoint}"
+        # The new member's cooling nodes are excluded from the start, without
+        # needing a first failure on each of them to find out.
+        fallback_cooling = await self._cooling_nodes(original_group, fallback_model)
+        if fallback_cooling:
+            tried_nodes.update(fallback_cooling)
+            logger.info(
+                f"[FailCache] Fallback member '{fallback_model}' excluding "
+                f"{len(fallback_cooling)} cooling node(s)"
+            )
+        current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
         current_data = await self._rebind_body_to_node(current_data, rsnap, new_base_url)
         logger.info(
             f"[FAILOVER] Retrying with fallback model {fallback_model} (attempt {attempt + 2})"
@@ -1203,6 +1602,7 @@ class OllamaProxy:
         *,
         will_retry: bool = False,
     ) -> None:
+        attempt_trail.record_upstream(model, host, status_code, detail)
         host_short = (host or "?").split("://", 1)[-1].rstrip("/")
         msg = (detail or "").replace("\n", " ")[:200]
         suffix = " → trying next node" if will_retry else ""
@@ -1220,7 +1620,7 @@ class OllamaProxy:
             async with async_session_maker() as session:
                 node_repo = NodeRepository(session)
                 for node in await node_repo.list_active():
-                    if node.base_url == base_url:
+                    if same_base(node.base_url, base_url):
                         return node
         except Exception as e:
             logger.debug(f"[LB] Node lookup failed for {base_url}: {e}")
@@ -1242,9 +1642,21 @@ class OllamaProxy:
         if endpoint not in self._CHAT_COMPLETION_ENDPOINTS or not isinstance(data, dict):
             return None
 
+        if node_type not in ("antigravity", "bedrock", "cursor"):
+            return None
+
+        # Secrets come from the node's vault credential, or from its own row.
+        node = await self._get_active_node_by_base_url(base_url)
+        secrets = None
+        if node:
+            try:
+                secrets = resolve_node_secrets(node)
+            except CredentialUnavailable as exc:
+                logger.error(f"[LB] node {base_url} cannot be used: {exc}")
+                return None
+
         if node_type == "antigravity":
-            node = await self._get_active_node_by_base_url(base_url)
-            if not node or not node.oauth_tokens:
+            if not node or not secrets.oauth_tokens:
                 logger.warning(f"[Antigravity] Missing OAuth on node {base_url}")
                 return None
             display_model = model_name or data.get("model", "unknown")
@@ -1256,8 +1668,8 @@ class OllamaProxy:
                 stream=stream,
                 endpoint=endpoint,
                 base_url=base_url,
-                oauth_tokens=node.oauth_tokens,
-                project_id=node.project_id,
+                oauth_tokens=secrets.oauth_tokens,
+                project_id=secrets.project_id,
                 node_headers=node_headers,
                 model_name=display_model,
                 username=username,
@@ -1267,11 +1679,10 @@ class OllamaProxy:
         if node_type == "bedrock":
             from app.bedrock_proxy import bedrock_credentials_configured, proxy_bedrock_request
 
-            node = await self._get_active_node_by_base_url(base_url)
             if not node or not bedrock_credentials_configured(
-                api_key=node.api_key,
-                secret_key=node.aws_secret_key,
-                region=node.aws_region,
+                api_key=secrets.api_key,
+                secret_key=secrets.aws_secret_access_key,
+                region=secrets.aws_region,
                 bedrock_auth_mode=getattr(node, "bedrock_auth_mode", None),
             ):
                 logger.warning(f"[Bedrock] Missing AWS credentials on node {base_url}")
@@ -1283,10 +1694,10 @@ class OllamaProxy:
                 stream=stream,
                 endpoint=endpoint,
                 base_url=base_url,
-                access_key=node.api_key,
-                secret_key=node.aws_secret_key,
-                region=node.aws_region,
-                session_token=node.aws_session_token,
+                access_key=secrets.api_key,
+                secret_key=secrets.aws_secret_access_key,
+                region=secrets.aws_region,
+                session_token=secrets.aws_session_token,
                 model_name=model_name or data.get("model", "unknown"),
                 username=username,
                 bedrock_auth_mode=getattr(node, "bedrock_auth_mode", None),
@@ -1295,8 +1706,7 @@ class OllamaProxy:
         if node_type == "cursor":
             from app.cursor_proxy import cursor_credentials_configured, proxy_cursor_request
 
-            node = await self._get_active_node_by_base_url(base_url)
-            if not node or not cursor_credentials_configured(node.api_key):
+            if not node or not cursor_credentials_configured(secrets.api_key):
                 logger.warning(f"[Cursor] Missing or invalid API key on node {base_url}")
                 return None
             logger.info(f"[Cursor] Routing request to Cursor AI for model={model_name}")
@@ -1305,7 +1715,7 @@ class OllamaProxy:
                 stream=stream,
                 endpoint=endpoint,
                 base_url=base_url,
-                api_key=node.api_key,
+                api_key=secrets.api_key,
                 model_name=model_name or data.get("model", "unknown"),
                 username=username,
                 node_id=getattr(node, "id", None),
@@ -1324,7 +1734,7 @@ class OllamaProxy:
                 node_repo = NodeRepository(session)
                 nodes = await node_repo.list_active()
                 for n in nodes:
-                    if n.base_url == base_url:
+                    if same_base(n.base_url, base_url):
                         return n.id
         except Exception:
             pass
@@ -1369,20 +1779,13 @@ class OllamaProxy:
 
     @staticmethod
     def _node_dict_from_orm(node: Any) -> Dict[str, Any]:
-        """Build load-balancer node dict from ``OllamaNode`` ORM row."""
+        """Build load-balancer node dict from ``OllamaNode`` ORM row.
+
+        Secrets are resolved through the vault bridge; raises
+        ``CredentialUnavailable`` when the node's credential cannot be used.
+        """
         return {
-            "node_id": node.id,
-            "node_name": node.name,
-            "base_url": node.base_url,
-            "api_key": node.api_key,
-            "node_type": node.node_type,
-            "priority": node.priority,
-            "weight": node.weight,
-            "health_status": node.health_status,
-            "headers": node.headers,
-            "oauth_tokens": node.oauth_tokens,
-            "project_id": node.project_id,
-            "scoped_models": node.scoped_models,
+            **routing_node_dict(node),
             "auto_cookie_refresh": getattr(node, "auto_cookie_refresh", False),
         }
 
@@ -1400,7 +1803,10 @@ class OllamaProxy:
                 for nid in dict.fromkeys(node_ids):
                     node = await node_repo.get_by_id(nid)
                     if node and node.is_active:
-                        out.append(self._node_dict_from_orm(node))
+                        try:
+                            out.append(self._node_dict_from_orm(node))
+                        except CredentialUnavailable as exc:
+                            logger.error(f"[LB] node {node.id} ({node.name}) skipped: {exc}")
                 return out
         except Exception as e:
             logger.warning(f"[LB] Error loading nodes by id {node_ids}: {e}")
@@ -1448,7 +1854,7 @@ class OllamaProxy:
         routing_catalog_names: Optional[List[str]] = None,
     ) -> Tuple[List[Dict[str, Any]], str]:
         """
-        Nodes that advertise this model under either the mapped real name or the client/display name.
+        Nodes that advertise this model under any of its mapped real names or the client/display name.
 
         Using only the first successful lookup misses nodes whose catalog uses the other spelling
         (e.g. display ``deepseek-v4-pro`` vs real ``deepseek-v4-pro:cloud``).
@@ -1469,9 +1875,17 @@ class OllamaProxy:
         # Group routing may target catalog-unavailable members; include synced nodes.
         include_unavailable = bool(routing_catalog_names)
 
+        own_count = 0
         for label in ordered:
-            real_label = model_mapper.get_real_model_name(label)
-            for v in (label, real_label):
+            # The other names are a fallback for a member that no node lists
+            # under its own name. Once the member has its own nodes, adding
+            # the other members' nodes sends node retries to nodes that do
+            # not serve the model: they answer 404 and bury the real error.
+            if label != model_name and own_count:
+                break
+            # A display name may map to several real names (one per node, say):
+            # ask for every one of them, not just the primary.
+            for v in (label, *model_mapper.get_all_real_names(label)):
                 if not v or v in seen_strings:
                     continue
                 seen_strings.add(v)
@@ -1484,6 +1898,8 @@ class OllamaProxy:
                     if nid is None:
                         continue
                     merged.setdefault(nid, n)
+            if label == model_name:
+                own_count = len(merged)
 
         return list(merged.values()), primary_real
 
@@ -1496,6 +1912,7 @@ class OllamaProxy:
         routing_catalog_names: Optional[List[str]] = None,
         strict_allowed_nodes: bool = False,
         node_priority_overrides: Optional[Dict[int, int]] = None,
+        default_url_fallback: bool = True,
     ) -> Tuple[str, Optional[str], str, Optional[Dict[str, Any]], bool]:
         """
         Select the best node URL for a model using load balancing.
@@ -1505,6 +1922,9 @@ class OllamaProxy:
             model_name: The model name to route
             exclude_nodes: List of base_url strings to exclude (already tried nodes)
             exclude_scoped: If True, skip nodes with scoped_models=True (normal load balancing)
+            default_url_fallback: If False, return no node (empty base_url) instead of the
+                default URL when every candidate is in ``exclude_nodes``. For callers
+                that treat the exclusion as a preference and will retry without it.
 
         Returns:
             Tuple of (base_url, api_key, node_type, headers). Falls back to self.base_url if load balancing is not configured or no nodes available.
@@ -1633,9 +2053,12 @@ class OllamaProxy:
 
             # Filter out excluded nodes
             if exclude_nodes:
+                # Tried nodes are named by an address recovered from the request
+                # URL, which may lack the version segment the stored base has.
+                excluded = {norm_base_for_match(u) for u in exclude_nodes}
                 filtered_nodes = [
                     n for n in nodes
-                    if n.get('base_url') not in exclude_nodes
+                    if norm_base_for_match(n.get('base_url')) not in excluded
                 ]
                 if filtered_nodes:
                     nodes = filtered_nodes
@@ -1645,7 +2068,7 @@ class OllamaProxy:
                     )
                 else:
                     # All known nodes excluded, try default if not excluded
-                    if self.base_url not in exclude_nodes:
+                    if default_url_fallback and self.base_url not in exclude_nodes:
                         logger.debug(f"[LB] All nodes excluded for model {model_name}, trying default URL")
                         return self.base_url, None, 'ollama', None, False
                     logger.debug(f"[LB] All nodes excluded for model {model_name}, no alternatives")
@@ -1674,6 +2097,7 @@ class OllamaProxy:
                 node_type = selected_node.get('node_type', 'ollama')
                 node_headers = selected_node.get('headers')
                 node_auto_cookie_refresh = selected_node.get('auto_cookie_refresh', False)
+                attempt_trail.note_node(node_base_url, node_name)
                 logger.debug(f"[LB] Selected node {node_name} ({node_type}) for model {model_name}")
                 if node_base_url:
                     return node_base_url, node_api_key, node_type, node_headers, node_auto_cookie_refresh
@@ -1807,7 +2231,13 @@ class OllamaProxy:
 
         return None
 
-    def _get_fallback_model(self, group_name: str, failed_model: str, tried_models: Optional[set] = None) -> Optional[str]:
+    def _get_fallback_model(
+        self,
+        group_name: str,
+        failed_model: str,
+        tried_models: Optional[set] = None,
+        needs_vision: bool = False,
+    ) -> Optional[str]:
         """
         Get the next fallback model from a group after a failure.
 
@@ -1815,11 +2245,12 @@ class OllamaProxy:
             group_name: Name of the model group
             failed_model: The model that failed (display name)
             tried_models: Set of model names already tried
+            needs_vision: Whether the request carries images (vision members first)
 
         Returns:
             Next fallback model display name, or None if no fallback available
         """
-        return model_group_manager.get_fallback(group_name, failed_model, tried_models)
+        return model_group_manager.get_fallback(group_name, failed_model, tried_models, needs_vision)
 
     @staticmethod
     def _strip_nonpositive_token_limits(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1997,13 +2428,16 @@ class OllamaProxy:
             return data_copy
         return data
 
-    async def _map_model_from_ollama(self, data: Any) -> Any:
+    async def _map_model_from_ollama(self, data: Any, override_model: Optional[str] = None) -> Any:
         """
         Map model names in response data from Ollama format to client format.
         Also transforms response to be Cursor-compatible.
         
         Args:
             data: Response data with potential model fields
+            override_model: When set (a request addressed to a model group), the
+                ``model`` field is forced to this value: the client sees the group
+                it asked for, not the member the gateway picked.
         
         Returns:
             Modified data with display model names and Cursor-compatible format
@@ -2013,7 +2447,10 @@ class OllamaProxy:
             
             # Handle 'model' field
             if 'model' in data_copy:
-                data_copy['model'] = model_mapper.get_display_model_name(data_copy['model'])
+                if override_model:
+                    data_copy['model'] = override_model
+                else:
+                    data_copy['model'] = model_mapper.get_display_model_name(data_copy['model'])
             
             # Handle 'name' field
             if 'name' in data_copy:
@@ -2399,7 +2836,7 @@ class OllamaProxy:
                 node_repo = NodeRepository(session)
                 nodes = await node_repo.list_active()
                 for n in nodes:
-                    if n.base_url == base_url:
+                    if same_base(n.base_url, base_url):
                         return n.id
         except Exception as e:
             logger.warning(f"[LB] Error resolving node id for base_url: {e}")
@@ -2421,7 +2858,7 @@ class OllamaProxy:
                 node_repo = NodeRepository(session)
                 nodes = await node_repo.list_active()
                 for n in nodes:
-                    if n.base_url == base_url:
+                    if same_base(n.base_url, base_url):
                         return {"id": n.id, "name": n.name, "code": n.code}
         except Exception as e:
             logger.warning(f"[LB] Error resolving node identity for base_url: {e}")
@@ -2482,6 +2919,26 @@ class OllamaProxy:
             source: Request source/client identifier
             url_path: Full request URL path
         """
+        # This is where a request ends, streamed ones included (the proxy
+        # wrapper has long returned by the time a stream is done): close the
+        # routing trace with the outcome. Done first so that a failing log
+        # queue cannot keep the trace open.
+        routing_trace.finish(status_code if status_code is not None else 200, duration_ms)
+        await live_events.end_current(
+            status_code if status_code is not None else 200, duration_ms,
+            total_tokens or (prompt_tokens + completion_tokens), model_name,
+        )
+        # How the request ended, for whoever finishes after the logger (the
+        # response cache keeps a streamed answer only if it ended well).
+        request_facts.note(
+            final_status=status_code if status_code is not None else 200, final_model=model_name,
+            final_prompt_tokens=prompt_tokens, final_completion_tokens=completion_tokens,
+        )
+        request_trace.finish(
+            status_code if status_code is not None else 200, model=model_name,
+            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, error=error_message,
+        )
+
         from app.background_tasks import queue_activity_log_async
 
         await queue_activity_log_async(
@@ -2495,9 +2952,174 @@ class OllamaProxy:
             duration_ms=duration_ms,
             error_message=error_message,
             source=source,
-            url_path=url_path
+            url_path=url_path,
+            model_group=request_facts.get("group"),
+            served_base_url=request_facts.get("served_base_url"),
+            cached_tokens=request_facts.get("cached_tokens"),
+            cache_status=request_facts.get(response_cache.STATUS),
+            cache_saved=request_facts.get(response_cache.SAVED),
+            trace_id=request_trace.current_trace_id(),
         )
+
+    async def _serve_from_cache(
+        self,
+        entry: Dict[str, Any],
+        *,
+        username: Optional[str],
+        model_name: Optional[str],
+        endpoint: str,
+        source: Optional[str],
+        url_path: Optional[str],
+        start_time: float,
+    ) -> Any:
+        """Answer a request from the response cache, verbatim, and log it as a hit.
+
+        A plain answer is returned as the stored JSON, a streamed one as the
+        stored chunks. The log row carries no tokens — none were spent — and
+        what the original answer cost travels along as the saving.
+        """
+        meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+        headers = response_cache.hit_headers(entry)
+        request_facts.note(**{
+            response_cache.STATUS: "hit", response_cache.SAVED: meta, "cache_headers": headers,
+        })
+        request_trace.note_cache_hit()
+        served_by = meta.get("model") or model_name
+        if username and served_by:
+            await self._log_user_activity(
+                username=username,
+                model_name=served_by,
+                request_type=endpoint.replace('/api/', '').replace('/v1/', '') if endpoint != '/api/chat' else 'chat/completions',
+                status_code=200,
+                duration_ms=int((time.monotonic() - start_time) * 1000),
+                source=source or self._detect_request_source(endpoint),
+                url_path=url_path or endpoint,
+            )
+        if entry.get("kind") == "stream":
+            return StreamingResponse(
+                response_cache.replay_stream(entry.get("payload") or []),
+                media_type=entry.get("media_type") or "text/event-stream",
+                headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", **headers},
+            )
+        return entry.get("payload")
     
+    @staticmethod
+    def _fail_cache_member(rsnap: Optional[Dict[str, str]], current_model: Optional[str]) -> Optional[str]:
+        """The group member a fail-cache entry belongs to: its client-visible name.
+
+        The routing snapshot holds the member's display name; the body's model
+        may already be the node-specific real name. Every fail-cache read and
+        write must use the same one.
+        """
+        snapshot = rsnap or {}
+        return snapshot.get("model") or snapshot.get("name") or current_model
+
+    async def _mark_node_fail_cache(
+        self,
+        original_group: Optional[str],
+        base_url: Optional[str],
+        status_code: int,
+        member_name: Optional[str] = None,
+    ) -> None:
+        """Put a (member, node) pair that just failed into the group's fail cache, if the group uses one."""
+        if not original_group or not base_url:
+            return
+        if not model_group_manager.is_fail_cache_enabled(original_group):
+            return
+        if status_code not in self.NODE_RETRYABLE_STATUS_CODES:
+            return
+        await model_group_manager.mark_node_failed(original_group, base_url, member_name=member_name)
+
+    async def _cooling_nodes(self, original_group: Optional[str], member_name: Optional[str]) -> set:
+        """Nodes currently cooling down for this group member (empty when the group has no fail cache)."""
+        if not original_group or not model_group_manager.is_fail_cache_enabled(original_group):
+            return set()
+        return await model_group_manager.get_failed_nodes(original_group, member_name)
+
+    async def _record_node_metric_bg(self, base_url: Optional[str], duration_ms: int, ok: bool) -> None:
+        """Attribute one finished upstream attempt to its node (fire-and-forget).
+
+        Feeds the per-node statistics: request count, average response time,
+        error rate. Call it for EVERY attempt — a failed one right after
+        ``_short_upstream_error`` and BEFORE the retry decision, or failures
+        that failover recovers from are never counted and the node's error
+        rate looks perfect.
+
+        The write runs on a detached task, so it can neither add latency to
+        the response nor raise into it.
+        """
+        if not base_url:
+            return
+        if ok:
+            request_facts.note(served_base_url=base_url)  # for the request's log row
+            request_trace.add_attempt(base_url, duration_ms, True)
+        else:
+            # The failure was recorded in the attempt trail just before this call.
+            failed = (attempt_trail.entries() or [{}])[-1]
+            request_trace.add_attempt(
+                base_url, duration_ms, False, model=failed.get("model"),
+                status=failed.get("status"), error=failed.get("reason"),
+            )
+
+        async def _do() -> None:
+            try:
+                node_id = await self._resolve_selected_node_id(base_url)
+                if node_id is None:
+                    return
+                from app.database import async_session_maker
+                from app.repositories.node_repository import NodeLoadMetricRepository
+
+                async with async_session_maker() as session:
+                    await NodeLoadMetricRepository(session).record_request(node_id, duration_ms, ok)
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[NodeMetrics] failed to record for base_url={base_url!r}: {e}")
+
+        _asyncio.create_task(_do())
+
+    @staticmethod
+    def _elapsed_ms(started_at: float) -> int:
+        return int((time.monotonic() - started_at) * 1000)
+
+    async def _log_stream_failure(
+        self,
+        *,
+        username: Optional[str],
+        model_name: Optional[str],
+        endpoint: str,
+        source: Optional[str],
+        url_path: Optional[str],
+        status_code: int,
+        error_message: str,
+        started_at: float,
+    ) -> None:
+        """Record a streaming request that ended in a terminal error.
+
+        A streaming reply commits HTTP 200 with its headers, so the error-log
+        middleware never sees the failure, and the success-path logger is
+        skipped by the early ``return``. Without this, a request that exhausted
+        every node and fallback leaves no row in Request Logs.
+
+        Never raises: logging must not break the error reply.
+        """
+        if not username or not model_name:
+            return
+        try:
+            await self._log_user_activity(
+                username=username,
+                model_name=model_name,
+                request_type=(
+                    endpoint.replace('/api/', '').replace('/v1/', '')
+                    if endpoint != '/api/chat' else 'chat/completions'
+                ),
+                status_code=status_code,
+                duration_ms=int((time.monotonic() - started_at) * 1000),
+                error_message=error_message,
+                source=source or self._detect_request_source(endpoint),
+                url_path=url_path or endpoint,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[STREAM] Failed to log stream failure: {exc}")
+
     async def proxy_request(
         self,
         method: str,
@@ -2508,6 +3130,98 @@ class OllamaProxy:
         client_headers: Optional[Dict[str, str]] = None,
         source: Optional[str] = None,
         url_path: Optional[str] = None,
+        condition_headers: Optional[Dict[str, str]] = None,
+    ):
+        """
+        Proxy a request upstream. See ``_proxy_request_inner`` for the routing.
+
+        This wrapper owns the per-request state that spans every attempt: it
+        opens the attempt trail and, when the request finally fails after more
+        than one attempt, appends the path that was tried to the error.
+
+        ``client_headers`` are forwarded to the node (filtered). An endpoint
+        that forwards none can still pass the request's headers as
+        ``condition_headers``: they are only evaluated by system-prompt
+        conditions and never leave the gateway.
+        """
+        attempt_trail.start()
+        routing_trace.start()
+        request_facts.start()
+        started = time.monotonic()
+        _group_fallback_ok_ctx.set(True)  # the inner flow narrows it for direct requests
+        # Body keys that start with "_" are routing's own state. Whatever is
+        # there on the way in came from the client (several endpoints hand
+        # over the body as it was sent) and would let it pin nodes or forge
+        # that state: drop it before anything reads it.
+        data = _strip_internal_for_wire(data)
+        # The live view (services/live_events.py) follows model traffic only,
+        # and not the calls the gateway makes for itself.
+        requested = (data.get("model") or data.get("name")) if isinstance(data, dict) else None
+        if (
+            method.upper() == "POST" and isinstance(requested, str) and requested
+            and (endpoint.startswith("/v1/") or endpoint in _LIVE_NATIVE_ENDPOINTS)
+            and not internal_calls.inside_internal_call()
+        ):
+            await live_events.start_current(
+                username, requested, source or self._detect_request_source(endpoint), url_path or endpoint)
+            request_trace.start(
+                endpoint=endpoint, model=requested, username=username,
+                source=source or self._detect_request_source(endpoint), stream=bool(stream),
+                headers=client_headers or condition_headers, body=data,
+            )
+
+        def close_trace(status_code: int) -> None:
+            routing_trace.finish(status_code, int((time.monotonic() - started) * 1000))
+
+        try:
+            result = await self._proxy_request_inner(
+                method=method, endpoint=endpoint, data=data, stream=stream,
+                username=username, client_headers=client_headers,
+                source=source, url_path=url_path, condition_headers=condition_headers,
+            )
+        except HTTPException as exc:
+            close_trace(exc.status_code)
+            await live_events.end_current(exc.status_code)  # no-op when the logger already ended it
+            request_trace.finish(exc.status_code, error=exc.detail if isinstance(exc.detail, str) else None)
+            if isinstance(exc.detail, str):
+                exc.detail = attempt_trail.with_summary(exc.detail)
+            raise
+        except Exception:
+            close_trace(500)
+            await live_events.end_current(500)
+            request_trace.finish(500, error="internal error")
+            raise
+        # A streamed answer has not been produced yet: its trace is closed
+        # when the stream is logged (_log_user_activity), with the real outcome.
+        cache_plan = request_facts.get(response_cache.PLAN)
+        if cache_plan is not None and request_facts.get(response_cache.STATUS) != "hit":
+            # A miss: keep the answer for the next identical request.
+            if isinstance(result, StreamingResponse):
+                result.body_iterator = response_cache.record_stream(
+                    cache_plan, result.body_iterator, result.media_type)
+            elif isinstance(result, dict):
+                await response_cache.store_plain(cache_plan, result)
+        if not isinstance(result, StreamingResponse):
+            close_trace(200)
+            await live_events.end_current(200)
+            request_trace.finish(200)
+        elif live_events.is_tracked() or request_trace.is_open():
+            # The logger ends a stream with its real outcome; this covers the
+            # streams it never sees (client gone, nobody to log for).
+            result.body_iterator = live_events.end_after_body(result.body_iterator, on_end=request_trace.finish)
+        return result
+
+    async def _proxy_request_inner(
+        self,
+        method: str,
+        endpoint: str,
+        data: Optional[Dict[str, Any]] = None,
+        stream: bool = False,
+        username: Optional[str] = None,
+        client_headers: Optional[Dict[str, str]] = None,
+        source: Optional[str] = None,
+        url_path: Optional[str] = None,
+        condition_headers: Optional[Dict[str, str]] = None,
     ):
         """
         Proxy request to Ollama with automatic failover.
@@ -2561,13 +3275,38 @@ class OllamaProxy:
         if data:
             # Store original model name before resolution
             original_model = data.get('model') or data.get('name')
+            # A flow's rules may look at who is asking. Keys that start with
+            # "_" stay inside the gateway (_strip_internal_for_wire).
+            if isinstance(data, dict):
+                data = {**data, flow_routing.AUTH_KEY: {"username": username}}
             data = await self._resolve_model_groups(data)
+            # The groups are loaded now (resolution loads them): apply the
+            # limits of an auto group before any node is chosen.
+            if method.upper() == "POST" and isinstance(original_model, str):
+                await self._enforce_auto_limits(username, original_model, data)
 
-            # Check if original model was a group (for failover)
             if original_model:
+                # A "group request" is one *addressed to a group name*. A model
+                # that merely belongs to a group, requested by its own name, is a
+                # direct request: it must go through the user's node / node-model
+                # access control and normal (non-scoped) node selection.
+                is_group_request = model_group_manager.is_group(original_model)
+                # The group the model belongs to is still tracked for a direct
+                # member request (system-prompt scoping uses it), but only a
+                # request addressed to the group may fall back to other members.
                 original_group = self._find_group_for_model(original_model)
-                if original_group:
-                    is_group_request = True
+                _group_fallback_ok_ctx.set(is_group_request)
+                if is_group_request:
+                    request_facts.note(group=original_model)
+                resolved_name = (data.get('model') or data.get('name')) if isinstance(data, dict) else None
+                await live_events.update_current(
+                    model=resolved_name if isinstance(resolved_name, str) else None,
+                    group=original_model if is_group_request else None,
+                )
+                request_trace.note_routing(
+                    group=original_model if is_group_request else None,
+                    model=resolved_name if isinstance(resolved_name, str) else None,
+                )
 
         # Extract model name for node selection and logging
         model_name = None
@@ -2630,8 +3369,7 @@ class OllamaProxy:
         node_type = 'ollama'
         node_headers = None
 
-        base_url, api_key, node_type, node_headers, auto_cookie_refresh = await self._select_node_url(
-            model_name or '',
+        selection = dict(
             exclude_scoped=not is_node_scoped and not is_group_request,
             allowed_node_ids=routing_allowed_node_ids,
             routing_catalog_names=routing_catalog_names,
@@ -2639,6 +3377,22 @@ class OllamaProxy:
             or (is_group_request and bool(routing_allowed_node_ids)),
             node_priority_overrides=node_priority_overrides,
         )
+        # Fail cache: prefer a node that is not cooling down for this member.
+        # Only a preference — when every node is cooling, one is used anyway
+        # rather than failing the request on the cache alone.
+        cooling_nodes = sorted(await self._cooling_nodes(original_group, model_name)) if not is_node_scoped else []
+        if cooling_nodes:
+            logger.info(
+                f"[FailCache] Group '{original_group}' member '{model_name}': "
+                f"avoiding {len(cooling_nodes)} cooling node(s)"
+            )
+            base_url, api_key, node_type, node_headers, auto_cookie_refresh = await self._select_node_url(
+                model_name or '', exclude_nodes=cooling_nodes, default_url_fallback=False, **selection,
+            )
+        if not base_url:
+            base_url, api_key, node_type, node_headers, auto_cookie_refresh = await self._select_node_url(
+                model_name or '', **selection,
+            )
 
         # Block if no node found (model unavailable)
         if not base_url:
@@ -2660,7 +3414,7 @@ class OllamaProxy:
                 detail=f"Model '{model_name}' is not available"
             )
 
-        url = f"{base_url}{endpoint}"
+        url = _compose_upstream_url(base_url, endpoint, node_type)
         if base_url:
             tried_nodes.add(base_url)
 
@@ -2711,7 +3465,7 @@ class OllamaProxy:
         # Antigravity / Bedrock routing runs inside failover wrappers via _try_specialized_node_proxy.
 
         # vLLM nodes don't support Ollama-specific parameters
-        if node_type == 'vllm' and isinstance(data, dict):
+        if is_openai_compatible(node_type) and isinstance(data, dict):
             data = data.copy()
             data.pop('keep_alive', None)
             if isinstance(data.get('options'), dict):
@@ -2747,10 +3501,16 @@ class OllamaProxy:
                 is_nvidia or
                 (node_headers and str(node_headers.get('x-skip-max-tokens-injection', '')).lower() in ('true', '1', 'yes'))
             )
+            # An Ollama client states its limit as options.num_predict; the
+            # bridge turns that into max_tokens, so a default added here would
+            # replace it. (A negative value means "no limit" and sends nothing.)
+            _num_predict = data['options'].get('num_predict') if isinstance(data.get('options'), dict) else None
+            _client_limit = isinstance(_num_predict, int) and not isinstance(_num_predict, bool) and _num_predict >= 0
             # Agent Router specifically rejects injected max_tokens with content-blocked error.
-            if not skip_max_tokens and base_url and 'agentrouter' not in base_url and 'max_tokens' not in data and 'max_completion_tokens' not in data:
-                data['max_tokens'] = 4096
-                logger.info(f"[vLLM] Default max_tokens=4096 injected for model {model_name}")
+            if not skip_max_tokens and not _client_limit and base_url and 'agentrouter' not in base_url and 'max_tokens' not in data and 'max_completion_tokens' not in data:
+                default_max_tokens = _default_max_tokens(base_url)
+                data['max_tokens'] = default_max_tokens
+                logger.info(f"[vLLM] Default max_tokens={default_max_tokens} injected for model {model_name}")
 
         # Step 3: Strip images from messages if model doesn't support vision
         # Use the mapped (real) model name for capability lookup
@@ -2762,7 +3522,12 @@ class OllamaProxy:
         # scoped). Transparent to the end user; applied only to text-generation
         # endpoints. Matches on: mapping=display_name (post group-resolution),
         # model=real_name, group=original group, node=selected node id/name/code.
-        if data and endpoint in ("/v1/chat/completions", "/api/chat", "/api/generate"):
+        # A call the gateway makes for itself (a routing classifier) is left
+        # alone: an admin's prompt would change what the classifier is asked.
+        if (
+            data and endpoint in ("/v1/chat/completions", "/api/chat", "/api/generate")
+            and not internal_calls.inside_internal_call()
+        ):
             mapping_display = routing_snapshot.get('model') or routing_snapshot.get('name')
             try:
                 from app.services.system_prompt_service import system_prompt_service
@@ -2775,9 +3540,30 @@ class OllamaProxy:
                     node_code=selected_node["code"] if selected_node else None,
                     node_id=selected_node_id,
                     user=username,
+                    client_headers=client_headers or condition_headers,
                 )
             except Exception as e:
                 logger.warning(f"[SystemPrompt] injection skipped due to error: {e}")
+
+        # Step 3.9: response cache. The body is final here (admin prompts are
+        # in), so the key covers everything the model would see. A hit ends
+        # the request; a miss leaves the plan for the wrapper, which stores
+        # the answer. The gateway's own calls stay out of it.
+        if data and isinstance(original_model, str) and not internal_calls.inside_internal_call():
+            cache_plan = response_cache.plan_for(
+                method=method, endpoint=endpoint, body=data, requested_model=original_model,
+                stream=bool(stream), username=username,
+                group=original_model if is_group_request else None,
+                headers=client_headers or condition_headers,
+            )
+            if cache_plan is not None:
+                request_facts.note(**{response_cache.PLAN: cache_plan})
+                cached = await response_cache.get(cache_plan.key) if cache_plan.lookup else None
+                if cached is not None and cached.get("kind") == ("stream" if stream else "plain"):
+                    return await self._serve_from_cache(
+                        cached, username=username, model_name=model_name, endpoint=endpoint,
+                        source=source, url_path=url_path, start_time=start_time,
+                    )
 
         # Validate data for POST requests
         if method.upper() == "POST" and not data:
@@ -2824,6 +3610,7 @@ class OllamaProxy:
                     source=source,
                     url_path=url_path,
                     node_priority_overrides=node_priority_overrides,
+                    is_group_request=is_group_request,
                 )
 
             # Non-streaming requests with failover support
@@ -2853,6 +3640,7 @@ class OllamaProxy:
                 source=source,
                 url_path=url_path,
                 node_priority_overrides=node_priority_overrides,
+                is_group_request=is_group_request,
             )
 
         except HTTPException:
@@ -2895,6 +3683,7 @@ class OllamaProxy:
         source: Optional[str] = None,
         url_path: Optional[str] = None,
         node_priority_overrides: Optional[Dict[int, int]] = None,
+        is_group_request: bool = False,
     ):
         """
         Handle streaming requests with automatic failover.
@@ -2919,6 +3708,9 @@ class OllamaProxy:
             StreamingResponse with failover support
         """
         rsnap = routing_snapshot if routing_snapshot is not None else {}
+        # A request addressed to a group is answered under the group's name,
+        # whichever member serves it (None = report the model itself).
+        response_model = original_group if is_group_request else None
         # Group can override the global default; captured once and reused by the
         # nested generator below (and its retry/fallback checks) via closure.
         max_failover_retries = model_group_manager.get_max_failover_retries(
@@ -2938,12 +3730,21 @@ class OllamaProxy:
             # Store error info for potential failover
             last_error = None
             current_data = data.copy() if data else {}
+            # A request that carries images must fail over to vision-capable members.
+            needs_vision = model_group_manager._detect_vision_request(current_data.get("messages", []))
             current_url = url
             current_api_key = api_key
             current_headers = node_headers
             current_node_type = node_type
 
+            # Fail cache: this member's cooling nodes are excluded from every
+            # retry of this request, not only the ones that fail again here.
+            tried_nodes.update(await self._cooling_nodes(
+                original_group, self._fail_cache_member(rsnap, current_data.get('model'))
+            ))
+
             for attempt in range(max_failover_retries + 1):
+                attempt_started = time.monotonic()
                 client = await self._get_http_client()
                 current_model = current_data.get('model', 'unknown')
                 current_base_url = self._base_url_from_request_url(
@@ -2954,7 +3755,9 @@ class OllamaProxy:
                     specialized = await self._try_specialized_node_proxy(
                         node_type=current_node_type,
                         base_url=current_base_url,
-                        data=current_data,
+                        # The provider-specific proxies build their own request from
+                        # this body: the gateway's own keys must not be in it.
+                        data=_strip_internal_for_wire(current_data),
                         stream=True,
                         endpoint=endpoint,
                         model_name=current_model,
@@ -2983,9 +3786,16 @@ class OllamaProxy:
                         error_msg,
                         will_retry=will_node_retry,
                     )
+                    await self._record_node_metric_bg(
+                        current_base_url, self._elapsed_ms(attempt_started), ok=False
+                    )
 
                     if will_node_retry:
                         tried_nodes.add(current_base_url)
+                        await self._mark_node_fail_cache(
+                            original_group, current_base_url, upstream_error,
+                            member_name=self._fail_cache_member(rsnap, current_model),
+                        )
                         new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                             current_model,
                             exclude_nodes=list(tried_nodes),
@@ -3010,7 +3820,7 @@ class OllamaProxy:
                                 f"[NODE RETRY] {current_base_url} → {new_base_url} "
                                 f"({new_node_type}) model={current_model}"
                             )
-                            current_url = f"{new_base_url}{endpoint}"
+                            current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                             current_api_key = new_api_key
                             current_headers = new_headers
                             current_node_type = new_node_type
@@ -3023,6 +3833,7 @@ class OllamaProxy:
                     failed_for_group = rsnap.get("model") or rsnap.get("name") or current_model
                     fallback_state = await self._apply_model_group_fallback(
                         original_group=original_group,
+                        failed_base_url=current_base_url,
                         failed_for_group=failed_for_group,
                         tried_models=tried_models,
                         original_data=original_data,
@@ -3036,6 +3847,7 @@ class OllamaProxy:
                         routing_catalog_names=routing_catalog_names,
                         status_code=upstream_error,
                         attempt=attempt,
+                        needs_vision=needs_vision,
                     )
                     if fallback_state:
                         (
@@ -3055,20 +3867,50 @@ class OllamaProxy:
                             "code": upstream_error,
                         }
                     }
-                    yield b"data: " + _json_dumps(error_response) + b"\n\n"
-                    yield b"data: [DONE]\n\n"
+                    await self._log_stream_failure(
+                        username=username, model_name=current_model, endpoint=endpoint,
+                        source=source, url_path=url_path,
+                        status_code=upstream_error, error_message=error_msg,
+                        started_at=start_time,
+                    )
+                    for _frame in _stream_error_frames(error_response, is_openai_endpoint, current_model):
+                        yield _frame
                     return
 
                 if specialized is not None:
                     if isinstance(specialized, StreamingResponse):
                         upstream_error: Optional[int] = None
+                        specialized_usage: Dict[str, int] = {}
                         async for chunk in specialized.body_iterator:
                             err_code = self._sse_error_code_from_chunk(chunk)
                             if err_code is not None:
                                 upstream_error = err_code
                                 break
+                            chunk_usage = self._usage_from_sse_chunk(chunk)
+                            if chunk_usage:
+                                specialized_usage = chunk_usage
+                            if response_model:
+                                chunk = self._with_response_model(chunk, response_model)
                             yield chunk
                         if upstream_error is None:
+                            await self._record_node_metric_bg(
+                                current_base_url, self._elapsed_ms(attempt_started), ok=True
+                            )
+                            # Specialized providers return before the generic
+                            # path's logging; log here or these requests never
+                            # reach the activity log.
+                            if username and current_model:
+                                await self._log_user_activity(
+                                    username=username,
+                                    model_name=current_model,
+                                    request_type=endpoint.replace('/api/', '').replace('/v1/', '') if endpoint != '/api/chat' else 'chat/completions',
+                                    prompt_tokens=specialized_usage.get("prompt_tokens", 0),
+                                    completion_tokens=specialized_usage.get("completion_tokens", 0),
+                                    status_code=200,
+                                    duration_ms=int((time.monotonic() - start_time) * 1000),
+                                    source=source or self._detect_request_source(endpoint),
+                                    url_path=url_path or endpoint,
+                                )
                             return
 
                         provider_label = current_node_type.capitalize()
@@ -3085,9 +3927,16 @@ class OllamaProxy:
                             error_msg,
                             will_retry=will_node_retry,
                         )
+                        await self._record_node_metric_bg(
+                            current_base_url, self._elapsed_ms(attempt_started), ok=False
+                        )
 
                         if will_node_retry:
                             tried_nodes.add(current_base_url)
+                            await self._mark_node_fail_cache(
+                                original_group, current_base_url, upstream_error,
+                                member_name=self._fail_cache_member(rsnap, current_model),
+                            )
                             new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                                 current_model,
                                 exclude_nodes=list(tried_nodes),
@@ -3112,7 +3961,7 @@ class OllamaProxy:
                                     f"[NODE RETRY] {current_base_url} → {new_base_url} "
                                     f"({new_node_type}) model={current_model}"
                                 )
-                                current_url = f"{new_base_url}{endpoint}"
+                                current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                                 current_api_key = new_api_key
                                 current_headers = new_headers
                                 current_node_type = new_node_type
@@ -3125,6 +3974,7 @@ class OllamaProxy:
                         failed_for_group = rsnap.get("model") or rsnap.get("name") or current_model
                         fallback_state = await self._apply_model_group_fallback(
                             original_group=original_group,
+                            failed_base_url=current_base_url,
                             failed_for_group=failed_for_group,
                             tried_models=tried_models,
                             original_data=original_data,
@@ -3138,6 +3988,7 @@ class OllamaProxy:
                             routing_catalog_names=routing_catalog_names,
                             status_code=upstream_error,
                             attempt=attempt,
+                            needs_vision=needs_vision,
                         )
                         if fallback_state:
                             (
@@ -3157,8 +4008,14 @@ class OllamaProxy:
                                 "code": upstream_error,
                             }
                         }
-                        yield b"data: " + _json_dumps(error_response) + b"\n\n"
-                        yield b"data: [DONE]\n\n"
+                        await self._log_stream_failure(
+                            username=username, model_name=current_model, endpoint=endpoint,
+                            source=source, url_path=url_path,
+                            status_code=upstream_error, error_message=error_msg,
+                            started_at=start_time,
+                        )
+                        for _frame in _stream_error_frames(error_response, is_openai_endpoint, current_model):
+                            yield _frame
                         return
                     logger.error(
                         f"[STREAM] Unexpected non-stream response from {current_node_type} node"
@@ -3173,13 +4030,8 @@ class OllamaProxy:
                     if current_data.get("tools"):
                         logger.debug(f"[STREAM START] Tools provided: {[t.get('function', {}).get('name') for t in current_data.get('tools', [])]}")
 
-                    request_headers = {}
-                    if client_headers:
-                        # Filter: never forward client IP / CDN hop headers to upstream (see module doc).
-                        request_headers.update({
-                            k: v for k, v in client_headers.items()
-                            if k.lower() not in _CLIENT_HEADERS_BLOCKED_FOR_UPSTREAM
-                        })
+                    # Never forward client IP / CDN hop / browser headers upstream.
+                    request_headers = _client_headers_for_upstream(client_headers)
                     if current_headers:
                         # Filter out internal proxy directives (not for upstream)
                         upstream_headers = {k: v for k, v in current_headers.items() if k.lower() != 'x-skip-max-tokens-injection'}
@@ -3187,14 +4039,26 @@ class OllamaProxy:
                     if current_api_key:
                         request_headers["Authorization"] = f"Bearer {current_api_key}"
 
+                    # The body for THIS node. current_data stays complete so the
+                    # next attempt (possibly another node type) adapts from it.
+                    # An Ollama-native chat on an OpenAI-compatible node is
+                    # spoken in OpenAI's format and translated back below;
+                    # decided per attempt, because a failover may change the
+                    # node type.
+                    bridged = is_bridged(endpoint, current_node_type)
+                    wire_data = _strip_internal_for_wire(current_data)
+                    if bridged and isinstance(wire_data, dict):
+                        wire_data = ollama_chat_to_openai(wire_data, stream=True)
+                    wire_data = _strip_node_specific_params(wire_data, current_node_type, current_base_url)
+
                     # Log full outgoing request body and headers for debugging (debug level only)
-                    if current_data:
-                        _provider_label = 'vLLM' if current_node_type == 'vllm' else 'Ollama'
-                        logger.debug(f"[OUTGOING] {_provider_label} request body: {_json_dumps(current_data, indent=True).decode()}")
+                    if wire_data:
+                        _provider_label = _node_provider_label(current_node_type)
+                        logger.debug(f"[OUTGOING] {_provider_label} request body: {_json_dumps(wire_data, indent=True).decode()}")
                     logger.debug(f"[OUTGOING] request headers: {request_headers}")
 
-                    async with client.stream("POST", current_url, json=current_data, headers=request_headers) as resp:
-                        provider_label = 'vLLM' if current_node_type == 'vllm' else 'Ollama'
+                    async with client.stream("POST", current_url, json=wire_data, headers=request_headers) as resp:
+                        provider_label = _node_provider_label(current_node_type)
                         if resp.status_code >= 400:
                             logger.warning(f"[STREAM] {provider_label} response status: {resp.status_code}")
                         else:
@@ -3206,7 +4070,7 @@ class OllamaProxy:
                             # Before failover, try refreshing the WAF cookie on the same node
                             if auto_cookie_refresh and resp.status_code in (302, 401, 403, 405, 407) and attempt < max_failover_retries:
                                 from app.waf_cookie_handler import refresh_waf_cookie
-                                current_base_url = current_url.rsplit(endpoint, 1)[0] if endpoint in current_url else base_url
+                                current_base_url = self._base_url_from_request_url(current_url, endpoint, base_url)
                                 refreshed, updated_headers, refresh_error = await refresh_waf_cookie(
                                     base_url=current_base_url,
                                     api_key=current_api_key,
@@ -3247,10 +4111,17 @@ class OllamaProxy:
                                 error_msg,
                                 will_retry=will_node_retry,
                             )
+                            await self._record_node_metric_bg(
+                                current_base_url, self._elapsed_ms(attempt_started), ok=False
+                            )
 
                             # === NODE-LEVEL RETRY (preferred pool first) ===
                             if will_node_retry:
                                 tried_nodes.add(current_base_url)
+                                await self._mark_node_fail_cache(
+                                    original_group, current_base_url, resp.status_code,
+                                    member_name=self._fail_cache_member(rsnap, current_model),
+                                )
 
                                 new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                                     current_model, exclude_nodes=list(tried_nodes),
@@ -3271,7 +4142,7 @@ class OllamaProxy:
                                         f"[NODE RETRY] {current_base_url} → {new_base_url} "
                                         f"({new_node_type}) model={current_model}"
                                     )
-                                    current_url = f"{new_base_url}{endpoint}"
+                                    current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                                     current_api_key = new_api_key
                                     current_headers = new_headers
                                     current_node_type = new_node_type
@@ -3284,6 +4155,7 @@ class OllamaProxy:
                             failed_for_group = rsnap.get('model') or rsnap.get('name') or current_model
                             fallback_state = await self._apply_model_group_fallback(
                                 original_group=original_group,
+                                failed_base_url=current_base_url,
                                 failed_for_group=failed_for_group,
                                 tried_models=tried_models,
                                 original_data=original_data,
@@ -3297,6 +4169,7 @@ class OllamaProxy:
                                 routing_catalog_names=routing_catalog_names,
                                 status_code=resp.status_code,
                                 attempt=attempt,
+                                needs_vision=needs_vision,
                             )
                             if fallback_state:
                                 (
@@ -3331,7 +4204,7 @@ class OllamaProxy:
                                 )
                                 logger.warning(f"[CONTEXT OVERFLOW] Model context limit reached: {error_msg}")
                             else:
-                                provider_label = 'vLLM' if current_node_type == 'vllm' else 'Ollama'
+                                provider_label = _node_provider_label(current_node_type)
                                 friendly_msg = f"{provider_label} upstream error: {error_msg}"
 
                             error_response = {
@@ -3341,8 +4214,14 @@ class OllamaProxy:
                                     "code": error_code
                                 }
                             }
-                            yield b'data: ' + _json_dumps(error_response) + b'\n\n'
-                            yield b'data: [DONE]\n\n'
+                            await self._log_stream_failure(
+                                username=username, model_name=current_model, endpoint=endpoint,
+                                source=source, url_path=url_path,
+                                status_code=resp.status_code, error_message=friendly_msg,
+                                started_at=start_time,
+                            )
+                            for _frame in _stream_error_frames(error_response, is_openai_endpoint, current_model):
+                                yield _frame
                             return
 
                         # Success! Stream the response
@@ -3376,7 +4255,19 @@ class OllamaProxy:
                         is_kimi_model = 'kimi' in current_model.lower() or 'moonshot' in current_model.lower()
                         is_deepseek_model = 'deepseek' in current_model.lower() or 'ds-' in current_model.lower()
 
-                        async for chunk in resp.aiter_raw():
+                        # The node answers in OpenAI SSE; an Ollama-native
+                        # client reads NDJSON. Every line goes through the
+                        # translator instead of the SSE handling below.
+                        native_stream = (
+                            OpenAIStreamToOllama(response_model or model_mapper.get_display_model_name(current_model))
+                            if bridged else None
+                        )
+
+                        # aiter_bytes, not aiter_raw: raw does not undo
+                        # Content-Encoding. A gzip-compressed SSE stream read raw
+                        # has no line starting with "data: ", so nothing is parsed
+                        # and the client gets an empty answer.
+                        async for chunk in resp.aiter_bytes():
                             if not chunk:
                                 continue
 
@@ -3396,6 +4287,10 @@ class OllamaProxy:
 
                             while b'\n' in buffer:
                                 line, buffer = buffer.split(b'\n', 1)
+                                if line and native_stream is not None:
+                                    for _frame in native_stream.feed(line):
+                                        yield _frame
+                                    continue
                                 if line:
                                     try:
                                         if line.startswith(b'data: '):
@@ -3448,7 +4343,7 @@ class OllamaProxy:
                                                                 content_chunk = {
                                                                     "id": json_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                                     "object": "chat.completion.chunk",
-                                                                    "model": model_mapper.get_display_model_name(current_model),
+                                                                    "model": response_model or model_mapper.get_display_model_name(current_model),
                                                                     "choices": [{
                                                                         "index": 0,
                                                                         "delta": {"content": clean_content},
@@ -3460,7 +4355,7 @@ class OllamaProxy:
                                                             tool_calls_chunk = {
                                                                 "id": json_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                                 "object": "chat.completion.chunk",
-                                                                "model": model_mapper.get_display_model_name(current_model),
+                                                                "model": response_model or model_mapper.get_display_model_name(current_model),
                                                                 "choices": [{
                                                                     "index": 0,
                                                                     "delta": {"tool_calls": tool_calls},
@@ -3472,7 +4367,7 @@ class OllamaProxy:
                                                             finish_chunk = {
                                                                 "id": json_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                                 "object": "chat.completion.chunk",
-                                                                "model": model_mapper.get_display_model_name(current_model),
+                                                                "model": response_model or model_mapper.get_display_model_name(current_model),
                                                                 "choices": [{
                                                                     "index": 0,
                                                                     "delta": {},
@@ -3482,7 +4377,7 @@ class OllamaProxy:
                                                             yield b'data: ' + _json_dumps(finish_chunk) + b'\n\n'
                                                             first_chunk_sent = True
                                                         else:
-                                                            mapped_data = await self._map_model_from_ollama(_json_loads(json_str))
+                                                            mapped_data = await self._map_model_from_ollama(_json_loads(json_str), override_model=response_model)
                                                             if isinstance(mapped_data, dict) and 'choices' in mapped_data:
                                                                 choices = mapped_data.get('choices', [])
                                                                 if choices and len(choices) > 0:
@@ -3546,7 +4441,7 @@ class OllamaProxy:
                                                                 content_chunk = {
                                                                     "id": json_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                                     "object": "chat.completion.chunk",
-                                                                    "model": model_mapper.get_display_model_name(current_model),
+                                                                    "model": response_model or model_mapper.get_display_model_name(current_model),
                                                                     "choices": [{
                                                                         "index": 0,
                                                                         "delta": {"content": clean_content},
@@ -3558,7 +4453,7 @@ class OllamaProxy:
                                                             tool_calls_chunk = {
                                                                 "id": json_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                                 "object": "chat.completion.chunk",
-                                                                "model": model_mapper.get_display_model_name(current_model),
+                                                                "model": response_model or model_mapper.get_display_model_name(current_model),
                                                                 "choices": [{
                                                                     "index": 0,
                                                                     "delta": {"tool_calls": tool_calls},
@@ -3570,7 +4465,7 @@ class OllamaProxy:
                                                             finish_chunk = {
                                                                 "id": json_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                                 "object": "chat.completion.chunk",
-                                                                "model": model_mapper.get_display_model_name(current_model),
+                                                                "model": response_model or model_mapper.get_display_model_name(current_model),
                                                                 "choices": [{
                                                                     "index": 0,
                                                                     "delta": {},
@@ -3581,7 +4476,7 @@ class OllamaProxy:
                                                             first_chunk_sent = True
                                                         else:
                                                             # Parsing failed — emit buffered content as plain text
-                                                            mapped_data = await self._map_model_from_ollama(_json_loads(json_str))
+                                                            mapped_data = await self._map_model_from_ollama(_json_loads(json_str), override_model=response_model)
                                                             if isinstance(mapped_data, dict) and 'choices' in mapped_data:
                                                                 choices = mapped_data.get('choices', [])
                                                                 if choices and len(choices) > 0:
@@ -3638,7 +4533,7 @@ class OllamaProxy:
                                                         deepseek_suspicion_buffer = ""
 
                                                 # Normal processing
-                                                mapped_data = await self._map_model_from_ollama(json_data)
+                                                mapped_data = await self._map_model_from_ollama(json_data, override_model=response_model)
 
                                                 # Extract delta for usage tracking
                                                 delta_obj = {}
@@ -3665,6 +4560,7 @@ class OllamaProxy:
                                                 if isinstance(mapped_data, dict) and 'usage' in mapped_data:
                                                     usage_data = mapped_data['usage']
                                                     if isinstance(usage_data, dict):
+                                                        request_facts.note_usage(usage_data)
                                                         prompt_tokens = usage_data.get('prompt_tokens', prompt_tokens)
                                                         completion_tokens = usage_data.get('completion_tokens', completion_tokens)
 
@@ -3769,7 +4665,7 @@ class OllamaProxy:
                                                     out_chunk = {
                                                         "id": mapped_data.get('id', f"chatcmpl-{uuid.uuid4().hex[:12]}"),
                                                         "object": mapped_data.get('object', 'chat.completion.chunk'),
-                                                        "model": model_mapper.get_display_model_name(current_model),
+                                                        "model": response_model or model_mapper.get_display_model_name(current_model),
                                                         "choices": [{
                                                             "index": 0,
                                                             "delta": out_delta,
@@ -3798,7 +4694,13 @@ class OllamaProxy:
                                             if json_str:
                                                 try:
                                                     json_data = _json_loads(json_str)
-                                                    mapped_data = await self._map_model_from_ollama(json_data)
+                                                    # Ollama reports token counts on its final
+                                                    # (done=true) line; without reading them the
+                                                    # activity row is logged with 0 tokens.
+                                                    if isinstance(json_data, dict) and json_data.get("done"):
+                                                        prompt_tokens = int(json_data.get("prompt_eval_count") or prompt_tokens or 0)
+                                                        completion_tokens = int(json_data.get("eval_count") or completion_tokens or 0)
+                                                    mapped_data = await self._map_model_from_ollama(json_data, override_model=response_model)
                                                     yield _json_dumps(mapped_data) + b'\n'
                                                 except (_json_decode_error, UnicodeDecodeError) as e:
                                                     logger.warning(f"[STREAM] JSON parse error: {e}, line: {line[:100]!r}")
@@ -3807,6 +4709,31 @@ class OllamaProxy:
                                     except (_json_decode_error, UnicodeDecodeError) as e:
                                         logger.warning(f"[STREAM] Buffer parse error: {e}, buffer: {line[:100]!r}")
                                         yield line + b'\n'
+
+                        if native_stream is not None:
+                            # A last line without a newline, then the closing
+                            # frame for providers that never send [DONE].
+                            for _frame in native_stream.feed(buffer) + native_stream.finish():
+                                yield _frame
+                            prompt_tokens = native_stream.prompt_tokens or prompt_tokens
+                            completion_tokens = native_stream.completion_tokens or completion_tokens
+                            if native_stream.error:
+                                # The node reported a failure inside a stream
+                                # that had already answered 200: the client got
+                                # the error frame, and nothing else records it.
+                                await self._record_node_metric_bg(
+                                    current_base_url, self._elapsed_ms(attempt_started), ok=False
+                                )
+                                await self._log_stream_failure(
+                                    username=username, model_name=current_model, endpoint=endpoint,
+                                    source=source, url_path=url_path, status_code=502,
+                                    error_message=native_stream.error, started_at=start_time,
+                                )
+                                return
+
+                        await self._record_node_metric_bg(
+                            current_base_url, self._elapsed_ms(attempt_started), ok=True
+                        )
 
                         # Log user activity after streaming
                         if username and current_model:
@@ -3837,7 +4764,7 @@ class OllamaProxy:
                                         content_chunk = {
                                             "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                                             "object": "chat.completion.chunk",
-                                            "model": model_mapper.get_display_model_name(current_model),
+                                            "model": response_model or model_mapper.get_display_model_name(current_model),
                                             "choices": [{"index": 0, "delta": {"content": clean_content}, "finish_reason": None}]
                                         }
                                         yield b'data: ' + _json_dumps(content_chunk) + b'\n\n'
@@ -3845,7 +4772,7 @@ class OllamaProxy:
                                     tool_calls_chunk = {
                                         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                                         "object": "chat.completion.chunk",
-                                        "model": model_mapper.get_display_model_name(current_model),
+                                        "model": response_model or model_mapper.get_display_model_name(current_model),
                                         "choices": [{"index": 0, "delta": {"tool_calls": tool_calls}, "finish_reason": None}]
                                     }
                                     yield b'data: ' + _json_dumps(tool_calls_chunk) + b'\n\n'
@@ -3853,7 +4780,7 @@ class OllamaProxy:
                                     finish_chunk = {
                                         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                                         "object": "chat.completion.chunk",
-                                        "model": model_mapper.get_display_model_name(current_model),
+                                        "model": response_model or model_mapper.get_display_model_name(current_model),
                                         "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
                                     }
                                     yield b'data: ' + _json_dumps(finish_chunk) + b'\n\n'
@@ -3862,7 +4789,7 @@ class OllamaProxy:
                                     text_chunk = {
                                         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                                         "object": "chat.completion.chunk",
-                                        "model": model_mapper.get_display_model_name(current_model),
+                                        "model": response_model or model_mapper.get_display_model_name(current_model),
                                         "choices": [{"index": 0, "delta": {"content": deepseek_content_buffer}, "finish_reason": None}]
                                     }
                                     yield b'data: ' + _json_dumps(text_chunk) + b'\n\n'
@@ -3875,7 +4802,7 @@ class OllamaProxy:
                                 text_chunk = {
                                     "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                                     "object": "chat.completion.chunk",
-                                    "model": model_mapper.get_display_model_name(current_model),
+                                    "model": response_model or model_mapper.get_display_model_name(current_model),
                                     "choices": [{"index": 0, "delta": {"content": deepseek_suspicion_buffer}, "finish_reason": None}]
                                 }
                                 yield b'data: ' + _json_dumps(text_chunk) + b'\n\n'
@@ -3889,15 +4816,22 @@ class OllamaProxy:
 
                 except httpx.RequestError as e:
                     logger.error(f"Network error while streaming to Ollama: {str(e)}")
+                    await self._record_node_metric_bg(
+                        current_base_url, self._elapsed_ms(attempt_started), ok=False
+                    )
                     current_model = current_data.get('model', 'unknown')
 
                     # === NODE-LEVEL RETRY ===
                     # Try the same model on a different node first
                     if attempt < max_failover_retries:
-                        current_base_url = current_url.rsplit(endpoint, 1)[0] if endpoint in current_url else base_url
+                        current_base_url = self._base_url_from_request_url(current_url, endpoint, base_url)
                         tried_nodes.add(current_base_url)
+                        await self._mark_node_fail_cache(
+                            original_group, current_base_url, 503,
+                            member_name=self._fail_cache_member(rsnap, current_model),
+                        )
 
-                        new_base_url, new_api_key, new_node_type, _, _ = await self._select_node_url(
+                        new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                             current_model, exclude_nodes=list(tried_nodes),
                             exclude_scoped=exclude_scoped,
                             allowed_node_ids=allowed_node_ids,
@@ -3916,8 +4850,9 @@ class OllamaProxy:
                                 f"[NODE RETRY] {current_base_url} → {new_base_url} "
                                 f"({new_node_type}) model={current_model}"
                             )
-                            current_url = f"{new_base_url}{endpoint}"
+                            current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                             current_api_key = new_api_key
+                            current_headers = new_headers
                             current_node_type = new_node_type
                             current_data = await self._rebind_body_to_node(
                                 current_data, rsnap, new_base_url
@@ -3927,13 +4862,22 @@ class OllamaProxy:
                         logger.info(f"[NODE RETRY] No more nodes for model {current_model}")
 
                     # === MODEL-LEVEL FALLBACK ===
-                    if original_group and attempt < max_failover_retries:
+                    if original_group and attempt < max_failover_retries and _group_fallback_ok_ctx.get():
                         failed_for_group = rsnap.get('model') or rsnap.get('name') or current_model
-                        fallback_model = self._get_fallback_model(original_group, failed_for_group, tried_models)
+                        # A node that cannot be reached counts as a 503 to the
+                        # group's flow, which then decides who is next.
+                        fallback_model, flow_decided = await self._flow_next_member(
+                            original_group, current_data, 503, current_base_url,
+                        )
+                        if not flow_decided:
+                            fallback_model = self._get_fallback_model(
+                                original_group, failed_for_group, tried_models, needs_vision
+                            )
 
-                        if fallback_model and fallback_model not in tried_models:
+                        if fallback_model and (flow_decided or fallback_model not in tried_models):
                             logger.warning(f"[FAILOVER] Connection error, trying fallback model: {fallback_model}")
                             tried_models.add(fallback_model)
+                            await live_events.update_current(model=fallback_model)
 
                             current_data = original_data.copy() if original_data else {}
                             current_data['model'] = fallback_model
@@ -3958,7 +4902,7 @@ class OllamaProxy:
 
                             fb_display = current_data.get('model') or current_data.get('name')
                             fb_allowed, fb_overrides = self._prepare_routing_allowed(current_data, fb_display)
-                            new_base_url, new_api_key, _, _, _ = await self._select_node_url(
+                            new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                                 fb_display or fallback_model,
                                 exclude_scoped=exclude_scoped,
                                 allowed_node_ids=fb_allowed,
@@ -3969,10 +4913,12 @@ class OllamaProxy:
                                 logger.warning(f"[FAILOVER] User '{username}' denied access to fallback node {new_base_url}, skipping")
                                 tried_nodes.add(new_base_url)
                                 new_base_url = None
-                            current_url = f"{new_base_url}{endpoint}" if new_base_url else ""
+                            current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type) if new_base_url else ""
                             if new_base_url:
                                 tried_nodes.add(new_base_url)
                                 current_api_key = new_api_key
+                                current_headers = new_headers
+                                current_node_type = new_node_type
                                 allowed_node_ids = fb_allowed
                                 current_data = await self._rebind_body_to_node(
                                     current_data, rsnap, new_base_url
@@ -3989,12 +4935,21 @@ class OllamaProxy:
                             "code": 503
                         }
                     }
-                    yield b'data: ' + _json_dumps(error_response) + b'\n\n'
-                    yield b'data: [DONE]\n\n'
+                    await self._log_stream_failure(
+                        username=username, model_name=current_model, endpoint=endpoint,
+                        source=source, url_path=url_path,
+                        status_code=503, error_message=f"Connection error: {str(e)}",
+                        started_at=start_time,
+                    )
+                    for _frame in _stream_error_frames(error_response, is_openai_endpoint, current_model):
+                        yield _frame
                     return
 
                 except Exception as e:
                     logger.error(f"Unexpected error while streaming: {str(e)}", exc_info=True)
+                    await self._record_node_metric_bg(
+                        current_base_url, self._elapsed_ms(attempt_started), ok=False
+                    )
                     error_response = {
                         "error": {
                             "message": f"Unexpected error: {str(e)}",
@@ -4002,8 +4957,14 @@ class OllamaProxy:
                             "code": 500
                         }
                     }
-                    yield b'data: ' + _json_dumps(error_response) + b'\n\n'
-                    yield b'data: [DONE]\n\n'
+                    await self._log_stream_failure(
+                        username=username, model_name=current_model, endpoint=endpoint,
+                        source=source, url_path=url_path,
+                        status_code=500, error_message=f"Unexpected error: {str(e)}",
+                        started_at=start_time,
+                    )
+                    for _frame in _stream_error_frames(error_response, is_openai_endpoint, current_model):
+                        yield _frame
                     return
 
         async def _tracked_stream():
@@ -4052,6 +5013,7 @@ class OllamaProxy:
         source: Optional[str] = None,
         url_path: Optional[str] = None,
         node_priority_overrides: Optional[Dict[int, int]] = None,
+        is_group_request: bool = False,
     ):
         """
         Handle non-streaming requests with automatic failover.
@@ -4076,6 +5038,9 @@ class OllamaProxy:
             Response from Ollama
         """
         rsnap = routing_snapshot if routing_snapshot is not None else {}
+        # A request addressed to a group is answered under the group's name,
+        # whichever member serves it (None = report the model itself).
+        response_model = original_group if is_group_request else None
         # Group can override the global default; see _stream_with_failover's twin.
         max_failover_retries = model_group_manager.get_max_failover_retries(
             original_group, DEFAULT_MAX_FAILOVER_RETRIES
@@ -4083,22 +5048,33 @@ class OllamaProxy:
         last_error = None
         current_url = url
         current_data = data.copy() if data else {}
+        # A request that carries images must fail over to vision-capable members.
+        needs_vision = model_group_manager._detect_vision_request(current_data.get("messages", []))
         current_api_key = api_key
         current_headers = node_headers
         current_node_type = node_type
 
+        # Fail cache: this member's cooling nodes are excluded from every
+        # retry of this request, not only the ones that fail again here.
+        tried_nodes.update(await self._cooling_nodes(
+            original_group, self._fail_cache_member(rsnap, current_data.get('model'))
+        ))
+
         for attempt in range(max_failover_retries + 1):
+            attempt_started = time.monotonic()
             client = await self._get_http_client()
             current_model = current_data.get('model') or model_name or 'unknown'
             current_base_url = self._base_url_from_request_url(
-                current_url, endpoint, url.rsplit(endpoint, 1)[0] if endpoint in url else ""
+                current_url, endpoint, self._base_url_from_request_url(url, endpoint, "")
             )
 
             try:
                 specialized = await self._try_specialized_node_proxy(
                     node_type=current_node_type,
                     base_url=current_base_url,
-                    data=current_data,
+                    # The provider-specific proxies build their own request from
+                    # this body: the gateway's own keys must not be in it.
+                    data=_strip_internal_for_wire(current_data),
                     stream=False,
                     endpoint=endpoint,
                     model_name=current_model,
@@ -4106,6 +5082,28 @@ class OllamaProxy:
                     node_headers=current_headers,
                 )
                 if specialized is not None:
+                    await self._record_node_metric_bg(
+                        current_base_url, self._elapsed_ms(attempt_started), ok=True
+                    )
+                    # Specialized providers return before the generic path's
+                    # logging; log here or these requests never reach the
+                    # activity log.
+                    if username and current_model:
+                        usage = (specialized.get("usage") if isinstance(specialized, dict) else None) or {}
+                        request_facts.note_usage(usage)
+                        await self._log_user_activity(
+                            username=username,
+                            model_name=current_model,
+                            request_type=endpoint.replace('/api/', '').replace('/v1/', '') if endpoint != '/api/chat' else 'chat/completions',
+                            prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
+                            completion_tokens=int(usage.get("completion_tokens", 0) or 0),
+                            status_code=200,
+                            duration_ms=int((time.monotonic() - start_time) * 1000),
+                            source=source or self._detect_request_source(endpoint),
+                            url_path=url_path or endpoint,
+                        )
+                    if response_model and isinstance(specialized, dict) and 'model' in specialized:
+                        specialized = {**specialized, 'model': response_model}
                     return specialized
             except HTTPException as exc:
                 if exc.status_code < 400:
@@ -4125,9 +5123,16 @@ class OllamaProxy:
                     error_text,
                     will_retry=will_node_retry,
                 )
+                await self._record_node_metric_bg(
+                    current_base_url, self._elapsed_ms(attempt_started), ok=False
+                )
 
                 if will_node_retry:
                     tried_nodes.add(current_base_url)
+                    await self._mark_node_fail_cache(
+                        original_group, current_base_url, response_status,
+                        member_name=self._fail_cache_member(rsnap, current_model),
+                    )
                     new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                         current_model,
                         exclude_nodes=list(tried_nodes),
@@ -4152,7 +5157,7 @@ class OllamaProxy:
                             f"[NODE RETRY] {current_base_url} → {new_base_url} "
                             f"({new_node_type}) model={current_model}"
                         )
-                        current_url = f"{new_base_url}{endpoint}"
+                        current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                         current_api_key = new_api_key
                         current_headers = new_headers
                         current_node_type = new_node_type
@@ -4166,6 +5171,7 @@ class OllamaProxy:
                 failed_for_group = rsnap.get("model") or rsnap.get("name") or current_model
                 fallback_state = await self._apply_model_group_fallback(
                     original_group=original_group,
+                    failed_base_url=current_base_url,
                     failed_for_group=failed_for_group,
                     tried_models=tried_models,
                     original_data=data,
@@ -4179,6 +5185,7 @@ class OllamaProxy:
                     routing_catalog_names=routing_catalog_names,
                     status_code=response_status,
                     attempt=attempt,
+                    needs_vision=needs_vision,
                 )
                 if fallback_state:
                     (
@@ -4195,18 +5202,13 @@ class OllamaProxy:
                 raise
 
             try:
-                provider_label = 'vLLM' if current_node_type == 'vllm' else 'Ollama'
+                provider_label = _node_provider_label(current_node_type)
                 logger.info(
                     f"Sending request to {provider_label}: {current_url} (attempt {attempt + 1})"
                 )
 
-                request_headers = {}
-                if client_headers:
-                    # Filter: never forward client IP / CDN hop headers to upstream (see module doc).
-                    request_headers.update({
-                        k: v for k, v in client_headers.items()
-                        if k.lower() not in _CLIENT_HEADERS_BLOCKED_FOR_UPSTREAM
-                    })
+                # Never forward client IP / CDN hop / browser headers upstream.
+                request_headers = _client_headers_for_upstream(client_headers)
                 if current_headers:
                     # Filter out internal proxy directives (not for upstream)
                     upstream_headers = {k: v for k, v in current_headers.items() if k.lower() != 'x-skip-max-tokens-injection'}
@@ -4214,18 +5216,32 @@ class OllamaProxy:
                 if current_api_key:
                     request_headers["Authorization"] = f"Bearer {current_api_key}"
 
+                # The body for THIS node. current_data stays complete so the
+                # next attempt (possibly another node type) adapts from it.
+                # An Ollama-native chat or embedding on an OpenAI-compatible
+                # node is spoken in OpenAI's format and translated back below;
+                # decided per attempt, because a failover may change the node type.
+                bridged = method.upper() == "POST" and is_bridged(endpoint, current_node_type)
+                wire_data = _strip_internal_for_wire(current_data)
+                if bridged and isinstance(wire_data, dict):
+                    wire_data = (
+                        ollama_embed_to_openai(wire_data) if is_embed_endpoint(endpoint)
+                        else ollama_chat_to_openai(wire_data, stream=False)
+                    )
+                wire_data = _strip_node_specific_params(wire_data, current_node_type, current_base_url)
+
                 # Log full outgoing request body and headers for debugging (debug level only)
-                if current_data:
-                    _provider_label = 'vLLM' if current_node_type == 'vllm' else 'Ollama'
-                    logger.debug(f"[OUTGOING] {_provider_label} request body: {_json_dumps(current_data, indent=True).decode()}")
+                if wire_data:
+                    _provider_label = _node_provider_label(current_node_type)
+                    logger.debug(f"[OUTGOING] {_provider_label} request body: {_json_dumps(wire_data, indent=True).decode()}")
                 logger.debug(f"[OUTGOING] request headers: {request_headers}")
 
                 if method.upper() == "GET":
                     response = await client.get(current_url, headers=request_headers)
                 elif method.upper() == "POST":
-                    response = await client.post(current_url, json=current_data, headers=request_headers)
+                    response = await client.post(current_url, json=wire_data, headers=request_headers)
                 elif method.upper() == "DELETE":
-                    response = await client.delete(current_url, json=current_data, headers=request_headers)
+                    response = await client.delete(current_url, json=wire_data, headers=request_headers)
                 else:
                     raise HTTPException(status_code=405, detail="Method not allowed")
 
@@ -4235,7 +5251,9 @@ class OllamaProxy:
                     # Before failover, try refreshing the WAF cookie on the same node
                     if auto_cookie_refresh and response.status_code in (302, 401, 403, 405, 407) and attempt < max_failover_retries:
                         from app.waf_cookie_handler import refresh_waf_cookie
-                        current_base_url = current_url.rsplit(endpoint, 1)[0] if endpoint in current_url else url.rsplit(endpoint, 1)[0]
+                        current_base_url = self._base_url_from_request_url(
+                            current_url, endpoint, self._base_url_from_request_url(url, endpoint, "")
+                        )
                         refreshed, updated_headers, refresh_error = await refresh_waf_cookie(
                             base_url=current_base_url,
                             api_key=current_api_key,
@@ -4249,17 +5267,7 @@ class OllamaProxy:
                             continue
                         logger.warning(f"[WAF] Cookie refresh failed for {current_base_url}: {refresh_error}")
 
-                    error_text = response.text
-                    try:
-                        err_json = json.loads(error_text)
-                        if isinstance(err_json, dict) and "error" in err_json:
-                            err_detail = err_json["error"]
-                            if isinstance(err_detail, dict) and "message" in err_detail:
-                                error_text = err_detail["message"]
-                            elif isinstance(err_detail, str):
-                                error_text = err_detail
-                    except (json.JSONDecodeError, TypeError, KeyError):
-                        pass
+                    error_text = _upstream_error_message(response.text)
 
                     will_node_retry = (
                         response.status_code in self.NODE_RETRYABLE_STATUS_CODES
@@ -4273,10 +5281,17 @@ class OllamaProxy:
                         error_text,
                         will_retry=will_node_retry,
                     )
+                    await self._record_node_metric_bg(
+                        current_base_url, self._elapsed_ms(attempt_started), ok=False
+                    )
 
                     # === NODE-LEVEL RETRY (preferred pool first) ===
                     if will_node_retry:
                         tried_nodes.add(current_base_url)
+                        await self._mark_node_fail_cache(
+                            original_group, current_base_url, response.status_code,
+                            member_name=self._fail_cache_member(rsnap, current_model),
+                        )
 
                         new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                             current_model, exclude_nodes=list(tried_nodes),
@@ -4297,7 +5312,7 @@ class OllamaProxy:
                                 f"[NODE RETRY] {current_base_url} → {new_base_url} "
                                 f"({new_node_type}) model={current_model}"
                             )
-                            current_url = f"{new_base_url}{endpoint}"
+                            current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                             current_api_key = new_api_key
                             current_headers = new_headers
                             current_node_type = new_node_type
@@ -4314,6 +5329,7 @@ class OllamaProxy:
                     failed_for_group = rsnap.get('model') or rsnap.get('name') or current_model
                     fallback_state = await self._apply_model_group_fallback(
                         original_group=original_group,
+                        failed_base_url=current_base_url,
                         failed_for_group=failed_for_group,
                         tried_models=tried_models,
                         original_data=data,
@@ -4327,6 +5343,7 @@ class OllamaProxy:
                         routing_catalog_names=routing_catalog_names,
                         status_code=response.status_code,
                         attempt=attempt,
+                        needs_vision=needs_vision,
                     )
                     if fallback_state:
                         (
@@ -4350,6 +5367,9 @@ class OllamaProxy:
                     )
 
                 # Success! Process response
+                await self._record_node_metric_bg(
+                    current_base_url, self._elapsed_ms(attempt_started), ok=True
+                )
                 try:
                     response_data = response.json()
                 except:
@@ -4372,9 +5392,23 @@ class OllamaProxy:
                 elif endpoint == "/v1/models":
                     response_data = self._map_openai_models_list(response_data)
                 elif is_openai_endpoint:
-                    response_data = await self._map_model_from_ollama(response_data)
+                    response_data = await self._map_model_from_ollama(response_data, override_model=response_model)
+                elif bridged and is_embed_endpoint(endpoint):
+                    response_data = openai_embed_to_ollama(
+                        response_data, endpoint, response_model or model_mapper.get_display_model_name(current_model),
+                    )
+                elif bridged and isinstance(response_data, dict) and "choices" in response_data:
+                    response_data = openai_completion_to_ollama(
+                        response_data, response_model or model_mapper.get_display_model_name(current_model),
+                    )
                 else:
                     response_data = self._map_native_ollama_response(response_data)
+                    # Native Ollama bodies name the model in `model` (chat /
+                    # generate) or `name` (show).
+                    if response_model and isinstance(response_data, dict):
+                        for key in ('model', 'name'):
+                            if key in response_data:
+                                response_data[key] = response_model
 
                 # Extract token usage for logging
                 prompt_tokens = 0
@@ -4391,6 +5425,7 @@ class OllamaProxy:
 
                     if 'usage' in response_data:
                         usage = response_data['usage']
+                        request_facts.note_usage(usage)
                         prompt_tokens = usage.get('prompt_tokens', 0)
                         completion_tokens = usage.get('completion_tokens', 0)
                         total_tokens = usage.get('total_tokens', 0)
@@ -4418,12 +5453,19 @@ class OllamaProxy:
                     f"[{provider_label}] connection failed model={current_model} "
                     f"host={current_base_url}: {e}"
                 )
+                await self._record_node_metric_bg(
+                    current_base_url, self._elapsed_ms(attempt_started), ok=False
+                )
 
                 # === NODE-LEVEL RETRY ===
                 if attempt < max_failover_retries:
                     tried_nodes.add(current_base_url)
+                    await self._mark_node_fail_cache(
+                        original_group, current_base_url, 503,
+                        member_name=self._fail_cache_member(rsnap, current_model),
+                    )
 
-                    new_base_url, new_api_key, new_node_type, _, _ = await self._select_node_url(
+                    new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                         current_model, exclude_nodes=list(tried_nodes),
                         exclude_scoped=exclude_scoped,
                         allowed_node_ids=allowed_node_ids,
@@ -4442,8 +5484,9 @@ class OllamaProxy:
                             f"[NODE RETRY] {current_base_url} → {new_base_url} "
                             f"({new_node_type}) model={current_model}"
                         )
-                        current_url = f"{new_base_url}{endpoint}"
+                        current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type)
                         current_api_key = new_api_key
+                        current_headers = new_headers
                         current_node_type = new_node_type
                         current_data = await self._rebind_body_to_node(
                             current_data, rsnap, new_base_url
@@ -4456,13 +5499,22 @@ class OllamaProxy:
                     logger.info(f"[NODE RETRY] No more nodes available for model {current_model}")
 
                 # === MODEL-LEVEL FALLBACK ===
-                if original_group and attempt < max_failover_retries:
+                if original_group and attempt < max_failover_retries and _group_fallback_ok_ctx.get():
                     failed_for_group = rsnap.get('model') or rsnap.get('name') or current_model
-                    fallback_model = self._get_fallback_model(original_group, failed_for_group, tried_models)
+                    # A node that cannot be reached counts as a 503 to the
+                    # group's flow, which then decides who is next.
+                    fallback_model, flow_decided = await self._flow_next_member(
+                        original_group, current_data, 503, current_base_url,
+                    )
+                    if not flow_decided:
+                        fallback_model = self._get_fallback_model(
+                            original_group, failed_for_group, tried_models, needs_vision
+                        )
 
-                    if fallback_model and fallback_model not in tried_models:
+                    if fallback_model and (flow_decided or fallback_model not in tried_models):
                         logger.warning(f"[FAILOVER] Connection error, trying fallback model: {fallback_model}")
                         tried_models.add(fallback_model)
+                        await live_events.update_current(model=fallback_model)
 
                         current_data = data.copy() if data else {}
                         current_data['model'] = fallback_model
@@ -4487,7 +5539,7 @@ class OllamaProxy:
 
                         fb_display = current_data.get('model') or current_data.get('name')
                         fb_allowed, fb_overrides = self._prepare_routing_allowed(current_data, fb_display)
-                        new_base_url, new_api_key, _, _, _ = await self._select_node_url(
+                        new_base_url, new_api_key, new_node_type, new_headers, _ = await self._select_node_url(
                             fb_display or fallback_model,
                             exclude_scoped=exclude_scoped,
                             allowed_node_ids=fb_allowed,
@@ -4498,10 +5550,12 @@ class OllamaProxy:
                             logger.warning(f"[FAILOVER] User '{username}' denied access to fallback node {new_base_url}, skipping")
                             tried_nodes.add(new_base_url)
                             new_base_url = None
-                        current_url = f"{new_base_url}{endpoint}" if new_base_url else ""
+                        current_url = _compose_upstream_url(new_base_url, endpoint, new_node_type) if new_base_url else ""
                         if new_base_url:
                             tried_nodes.add(new_base_url)
                             current_api_key = new_api_key
+                            current_headers = new_headers
+                            current_node_type = new_node_type
                             allowed_node_ids = fb_allowed
                             current_data = await self._rebind_body_to_node(
                                 current_data, rsnap, new_base_url
@@ -4522,6 +5576,9 @@ class OllamaProxy:
                 raise
 
             except Exception as e:
+                await self._record_node_metric_bg(
+                    current_base_url, self._elapsed_ms(attempt_started), ok=False
+                )
                 raise HTTPException(
                     status_code=500,
                     detail=f"Proxy error: {str(e)}"
