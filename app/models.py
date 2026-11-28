@@ -165,6 +165,9 @@ class CreateMappingRequest(BaseModel):
     """Create or update model mapping request"""
     display_name: str
     real_name: str
+    # On update only: the real name the mapping HAS, to tell it apart from the
+    # display name's other mappings. Not needed when there is just one.
+    old_real_name: Optional[str] = None
     node_ids: Optional[List[int]] = None  # empty / omitted = global (all nodes)
     node_id: Optional[int] = None  # deprecated: use node_ids
     context_length: Optional[str] = None  # Human-friendly format: "198K", "128K", "1M", "32768"

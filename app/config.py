@@ -4,7 +4,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Dict, Optional, List, Any, Tuple
+from typing import Dict, Iterable, Mapping, Optional, List, Any, Tuple
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 
@@ -187,10 +187,16 @@ def get_context_length_for_model(model_name: str) -> int:
 class ModelMappingManager:
     """
     Manage model name mappings
-    
+
     Uses PostgreSQL for storage with JSON file cache for performance.
+
+    A display name may have SEVERAL mappings: the same client-visible model
+    can be called differently on different nodes. Each mapping is either
+    global (applies on every node) or pinned to specific nodes. For one
+    display name there is at most one global mapping and a node appears in at
+    most one pinned mapping, so the real name for a node is never ambiguous.
     """
-    
+
     def __init__(self, cache_dir: Optional[str] = None):
         # Auto-detect cache directory: /app/cache for Docker, ./cache for local
         if cache_dir is None:
@@ -199,62 +205,104 @@ class ModelMappingManager:
             else:
                 # Local development
                 cache_dir = os.path.join(os.getcwd(), "cache")
-        
+
         self.cache_dir = cache_dir
         self.cache_file = os.path.join(cache_dir, "model_mappings.json")
-        self._mappings: Dict[str, str] = {}
+        # display_name -> its mappings in creation order:
+        #   [{"real_name": str, "node_ids": [int, ...]}, ...]   (empty node_ids = global)
+        self._mappings: Dict[str, List[Dict[str, Any]]] = {}
         self._reverse_mappings: Dict[str, List[str]] = {}  # One real_name can have multiple display_names
         self._context_lengths: Dict[str, int] = {}  # display_name -> context_length (token)
         self._capabilities: Dict[str, List[str]] = {}  # display_name -> capabilities
-        self._mapping_node_ids: Dict[str, List[int]] = {}  # display_name -> restricted node ids (empty entry = global)
         self._cache_loaded = False
-        
+
         # Ensure cache directory exists
         os.makedirs(cache_dir, exist_ok=True)
         print(f"Using cache directory: {cache_dir}")
-    
+
+    def _index_rows(self, rows: Iterable[Mapping[str, Any]]) -> None:
+        """Rebuild every in-memory lookup from mapping rows.
+
+        Each row is ``{"display_name", "real_name", "node_ids", "context_length",
+        "capabilities"}``, in creation order. When several rows share a display
+        name, the first one that carries a context length (or capabilities)
+        describes the display name.
+        """
+        mappings: Dict[str, List[Dict[str, Any]]] = {}
+        reverse: Dict[str, List[str]] = {}
+        context_lengths: Dict[str, int] = {}
+        capabilities: Dict[str, List[str]] = {}
+        for row in rows:
+            display_name, real_name = row["display_name"], row["real_name"]
+            mappings.setdefault(display_name, []).append({
+                "real_name": real_name,
+                "node_ids": sorted({int(n) for n in (row.get("node_ids") or [])}),
+            })
+            display_names = reverse.setdefault(real_name, [])
+            if display_name not in display_names:
+                display_names.append(display_name)
+            if row.get("context_length") and display_name not in context_lengths:
+                context_lengths[display_name] = row["context_length"]
+            if row.get("capabilities") and display_name not in capabilities:
+                capabilities[display_name] = list(row["capabilities"])
+        self._mappings = mappings
+        self._reverse_mappings = reverse
+        self._context_lengths = context_lengths
+        self._capabilities = capabilities
+
     def _load_from_cache_file(self) -> bool:
         """Load model mappings from JSON cache file"""
         try:
             if not os.path.exists(self.cache_file):
                 return False
-            
+
             with open(self.cache_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-                self._mappings = data.get("mappings", {})
-                
-                # Handle both old format (string) and new format (list) for reverse_mappings
-                reverse_mappings_raw = data.get("reverse_mappings", {})
-                self._reverse_mappings = {}
-                
-                for real_name, display_names in reverse_mappings_raw.items():
-                    if isinstance(display_names, str):
-                        # Old format: convert string to list
-                        self._reverse_mappings[real_name] = [display_names]
-                    elif isinstance(display_names, list):
-                        # New format: use as-is
-                        self._reverse_mappings[real_name] = display_names
-                    else:
-                        # Invalid format: skip
-                        continue
-                
-                self._cache_loaded = True
-                print(f"Loaded {len(self._mappings)} model mappings from cache file")
-                
-                # Load context lengths and capabilities
-                self._context_lengths = data.get("context_lengths", {})
-                self._capabilities = data.get("capabilities", {})
-                self._mapping_node_ids = data.get("mapping_node_ids", {})
-                if self._context_lengths:
-                    print(f"Loaded {len(self._context_lengths)} context length configs from cache file")
-                if self._capabilities:
-                    print(f"Loaded {len(self._capabilities)} capabilities configs from cache file")
-                
-                return True
+
+            # A snapshot written before several mappings per display name
+            # existed holds one real name per display name, with the node
+            # restriction in a separate "mapping_node_ids" table.
+            legacy_node_ids = data.get("mapping_node_ids", {}) or {}
+            mappings: Dict[str, List[Dict[str, Any]]] = {}
+            for display_name, value in (data.get("mappings", {}) or {}).items():
+                if isinstance(value, str):
+                    mappings[display_name] = [{
+                        "real_name": value,
+                        "node_ids": sorted({int(n) for n in legacy_node_ids.get(display_name, [])}),
+                    }]
+                elif isinstance(value, list):
+                    mappings[display_name] = [
+                        {
+                            "real_name": entry["real_name"],
+                            "node_ids": sorted({int(n) for n in (entry.get("node_ids") or [])}),
+                        }
+                        for entry in value
+                        if isinstance(entry, dict) and entry.get("real_name")
+                    ]
+
+            # Handle both old format (string) and new format (list) for reverse_mappings
+            reverse_mappings: Dict[str, List[str]] = {}
+            for real_name, display_names in (data.get("reverse_mappings", {}) or {}).items():
+                if isinstance(display_names, str):
+                    reverse_mappings[real_name] = [display_names]
+                elif isinstance(display_names, list):
+                    reverse_mappings[real_name] = display_names
+
+            self._mappings = mappings
+            self._reverse_mappings = reverse_mappings
+            self._context_lengths = data.get("context_lengths", {}) or {}
+            self._capabilities = data.get("capabilities", {}) or {}
+            self._cache_loaded = True
+            print(f"Loaded {len(self._mappings)} model mappings from cache file")
+            if self._context_lengths:
+                print(f"Loaded {len(self._context_lengths)} context length configs from cache file")
+            if self._capabilities:
+                print(f"Loaded {len(self._capabilities)} capabilities configs from cache file")
+            return True
         except Exception as e:
             print(f"Error loading model mappings from cache file: {e}")
             return False
-    
+
     def _save_to_cache_file(self):
         """Save model mappings to JSON cache file"""
         try:
@@ -263,19 +311,18 @@ class ModelMappingManager:
                 "reverse_mappings": self._reverse_mappings,
                 "context_lengths": self._context_lengths,
                 "capabilities": self._capabilities,
-                "mapping_node_ids": self._mapping_node_ids,
             }
-            
+
             # Write to temporary file first, then rename (atomic operation)
             temp_file = f"{self.cache_file}.tmp"
             with open(temp_file, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2)
-            
+
             # Atomic rename
             if os.path.exists(self.cache_file):
                 os.remove(self.cache_file)
             os.rename(temp_file, self.cache_file)
-            
+
             print(f"Saved {len(self._mappings)} model mappings to cache file")
         except Exception as e:
             print(f"Error saving model mappings to cache file: {e}")
@@ -286,69 +333,53 @@ class ModelMappingManager:
                     os.remove(temp_file)
                 except:
                     pass
-    
+
+    @staticmethod
+    def _row_dict(mapping: Any) -> Dict[str, Any]:
+        """A ``ModelMapping`` row (nodes loaded) as plain data."""
+        return {
+            "display_name": mapping.display_name,
+            "real_name": mapping.real_name,
+            "node_ids": sorted({n.id for n in mapping.nodes}) if mapping.nodes else [],
+            "context_length": mapping.context_length,
+            "capabilities": mapping.capabilities,
+            "created_at": mapping.created_at.isoformat() if mapping.created_at else None,
+        }
+
     async def _load_from_db(self):
-        """Load model mappings from PostgreSQL"""
+        """Load model mappings from PostgreSQL.
+
+        A failed load leaves the mappings that are already in memory in place:
+        every write reloads from here, and a database hiccup right after one
+        must not leave the gateway without any mapping at all.
+        """
         try:
             from app.repositories.model_mapping_repository import ModelMappingRepository
             from app.database import async_session_maker
-            
+
             async with async_session_maker() as session:
                 repo = ModelMappingRepository(session)
-                mappings = await repo.list_all()
-                
-                self._mappings = {m.display_name: m.real_name for m in mappings}
-                
-                # Build reverse mapping: one real_name can have multiple display_names
-                self._reverse_mappings = {}
-                for m in mappings:
-                    if m.real_name not in self._reverse_mappings:
-                        self._reverse_mappings[m.real_name] = []
-                    self._reverse_mappings[m.real_name].append(m.display_name)
-                
-                # Build context lengths dict
-                self._context_lengths = {
-                    m.display_name: m.context_length 
-                    for m in mappings 
-                    if m.context_length
-                }
+                rows = [self._row_dict(m) for m in await repo.list_all()]
 
-                # Build capabilities dict
-                self._capabilities = {
-                    m.display_name: m.capabilities
-                    for m in mappings
-                    if m.capabilities
-                }
+            self._index_rows(rows)
+            self._cache_loaded = True
 
-                self._mapping_node_ids = {}
-                for m in mappings:
-                    if m.nodes:
-                        self._mapping_node_ids[m.display_name] = sorted({n.id for n in m.nodes})
+            # Save to cache file
+            self._save_to_cache_file()
 
-                self._cache_loaded = True
+            print(f"Loaded {len(self._mappings)} model mappings from database")
+            if self._context_lengths:
+                print(f"Loaded {len(self._context_lengths)} context length configs from database")
 
-                # Save to cache file
-                self._save_to_cache_file()
-                
-                print(f"Loaded {len(self._mappings)} model mappings from database")
-                if self._context_lengths:
-                    print(f"Loaded {len(self._context_lengths)} context length configs from database")
-                
         except Exception as e:
             print(f"Error loading model mappings from DB: {e}")
-            # No fallback - mappings will be empty
-            self._mappings = {}
-            self._reverse_mappings = {}
-            self._context_lengths = {}
-            self._capabilities = {}
-            self._mapping_node_ids = {}
-    
+
     async def ensure_loaded(self):
         """
         Load model mappings once per process.
 
         PostgreSQL is the source of truth. The JSON file under cache_dir is a
-        write-through snapshot (see _load_from_db / create_or_update_mapping);
+        write-through snapshot (see _load_from_db);
 
         loading from file first caused stale mappings when DB was updated but the
         on-disk file still held an older snapshot (e.g. Docker volume).
@@ -368,17 +399,28 @@ class ModelMappingManager:
 
     def get_restricted_node_ids(self, display_name: str) -> Optional[List[int]]:
         """
-        If this display name has node restrictions in DB, return those node ids.
-        Returns None when the mapping is global (any node).
+        The nodes this display name may be routed to, or None when any node will do.
+
+        Every mapping pinned to nodes: the union of those nodes. As soon as one
+        mapping is global the display name is valid on every node, so there is
+        no restriction.
         """
         key = self._mapping_lookup_key(display_name)
-        ids = self._mapping_node_restrictions(display_name, key)
-        if not ids:
+        if key is None and display_name.endswith(":latest"):
+            # A row stored without a tag also restricts the ``:latest`` spelling.
+            bare = display_name[: -len(":latest")]
+            if bare in self._mappings:
+                key = bare
+        if key is None:
             return None
-        return list(ids)
+        candidates = self._mappings[key]
+        if any(not c["node_ids"] for c in candidates):
+            return None
+        ids = sorted({n for c in candidates for n in c["node_ids"]})
+        return ids or None
 
     def _mapping_lookup_key(self, display_name: str) -> Optional[str]:
-        """Internal key used in `_mappings` / `_mapping_node_ids` for this client-visible name."""
+        """Internal key used in `_mappings` for this client-visible name."""
         if display_name in self._mappings:
             return display_name
         if ':' not in display_name:
@@ -387,100 +429,89 @@ class ModelMappingManager:
                 return latest_name
         return None
 
-    def _mapping_node_restrictions(
-        self, incoming_display_name: str, mapping_key: Optional[str]
-    ) -> Optional[List[int]]:
-        """
-        Junction table is keyed by ORM ``ModelMapping.display_name``. Client/group names may differ
-        only by ``:latest`` (e.g. row stored as ``foo:latest`` vs member ``foo``). Align keys so a
-        configured restriction is never mistaken as "missing" (which would apply mapping globally).
-
-        Returns:
-            None if no junction row matched any alias (mapping applies on every node).
-            Non-empty list: mapping applies only on these node ids.
-        """
-        candidates: List[str] = []
-        seen: set[str] = set()
-
-        def add(name: Optional[str]) -> None:
-            if not name or name in seen:
-                return
-            seen.add(name)
-            candidates.append(name)
-
-        add(mapping_key)
-        add(incoming_display_name)
-
-        def add_latest_variant(name: Optional[str]) -> None:
-            if not name:
-                return
-            if name.endswith(":latest"):
-                add(name[: -len(":latest")])
-            elif ":" not in name:
-                add(f"{name}:latest")
-
-        add_latest_variant(mapping_key)
-        add_latest_variant(incoming_display_name)
-
-        for c in candidates:
-            if c in self._mapping_node_ids:
-                return self._mapping_node_ids[c]
-        return None
-
     def get_real_model_name_for_node(
         self, display_name: str, selected_node_id: Optional[int]
     ) -> str:
         """
-        Map display -> real only when appropriate for the outbound node.
+        Map display -> real for the outbound node.
 
-        If the mapping row limits nodes (junction non-empty), apply ``real_name`` only when
-        ``selected_node_id`` is in that set. Otherwise forward ``display_name`` so catalogs
-        that use the client-visible tag stay aligned.
-
-        Missing junction entry or empty junction list means global mapping (same as
-        ``get_real_model_name``).
+        1. The mapping pinned to ``selected_node_id`` wins.
+        2. Otherwise the global mapping (no node restriction) applies.
+        3. Otherwise — every mapping is pinned and none covers this node — the
+           ``display_name`` is forwarded as it is, so catalogs that use the
+           client-visible tag stay aligned.
         """
         key = self._mapping_lookup_key(display_name)
         if key is None:
             return display_name
-        real = self._mappings[key]
-        restricted = self._mapping_node_restrictions(display_name, key)
-        if restricted is None or not restricted:
-            return real
-        if selected_node_id is not None and selected_node_id in restricted:
-            return real
+        candidates = self._mappings[key]
+        if selected_node_id is not None:
+            for candidate in candidates:
+                if selected_node_id in candidate["node_ids"]:
+                    return candidate["real_name"]
+        for candidate in candidates:
+            if not candidate["node_ids"]:
+                return candidate["real_name"]
         return display_name
 
     def get_real_model_name(self, display_name: str) -> str:
         """
         Convert display name to real Ollama model name
         (client -> ollama)
-        
+
         Args:
             display_name: Model name from client (e.g., "gpt-oss:120b" or "glm-4.6")
-        
+
         Returns:
             Real model name for Ollama (e.g., "gpt-oss:120b-cloud")
-        
+
         Note:
             If display_name has no tag (no ':'), try with ':latest' suffix as well.
             Ollama automatically appends ':latest' to tagless model names.
+
+            With several mappings for the display name this is its PRIMARY
+            real name: the global mapping's, or the first one's when all are
+            pinned to nodes. Use ``get_real_model_name_for_node`` once the
+            node is known and ``get_all_real_names`` to find nodes.
         """
         key = self._mapping_lookup_key(display_name)
         if key is None:
             return display_name
-        return self._mappings[key]
-    
+        candidates = self._mappings[key]
+        if not candidates:
+            return display_name
+        for candidate in candidates:
+            if not candidate["node_ids"]:
+                return candidate["real_name"]
+        return candidates[0]["real_name"]
+
+    def get_all_real_names(self, display_name: str) -> List[str]:
+        """Every real name this display name maps to; ``[display_name]`` when it has no mapping.
+
+        Node lookup must ask for all of them: with several mappings each node
+        lists the model under a different real name.
+        """
+        key = self._mapping_lookup_key(display_name)
+        if key is None or not self._mappings[key]:
+            return [display_name]
+        return list(dict.fromkeys(c["real_name"] for c in self._mappings[key]))
+
+    def all_real_names(self) -> List[str]:
+        """Every real name any display name maps to, each once."""
+        return list(dict.fromkeys(
+            c["real_name"] for candidates in self._mappings.values() for c in candidates
+        ))
+
     def get_display_model_name(self, real_name: str) -> str:
         """
         Convert real Ollama model name to display name
         (ollama -> client)
-        
+
         If multiple display names map to the same real name, returns the first one.
-        
+
         Args:
             real_name: Model name from Ollama (e.g., "gpt-oss:120b-cloud")
-        
+
         Returns:
             Display model name for client (e.g., "gpt-oss:120b")
         """
@@ -488,14 +519,14 @@ class ModelMappingManager:
         if display_names:
             return display_names[0]  # Return first display name
         return real_name  # No mapping found, return as-is
-    
+
     def get_all_display_names_for_real_name(self, real_name: str) -> List[str]:
         """
         Get all display names that map to a given real name
-        
+
         Args:
             real_name: Real Ollama model name (e.g., "qwen2.5-coder:latest")
-        
+
         Returns:
             List of display names (e.g., ["qwen3-coder:480b", "qwen3-coder:780b"])
             If no mappings exist, returns [real_name]
@@ -504,34 +535,34 @@ class ModelMappingManager:
         if display_names:
             return display_names
         return [real_name]  # No mapping found, return real_name as single item
-    
+
     def get_all_mappings(self) -> Dict[str, str]:
-        """Get all model mappings"""
-        return self._mappings.copy()
-    
+        """All display names with their primary real name (see ``get_real_model_name``)."""
+        return {display_name: self.get_real_model_name(display_name) for display_name in self._mappings}
+
     def get_context_length(self, model_name: str) -> Optional[int]:
         """
         Model için context uzunluğunu döner.
         Önce display_name ile, sonra real_name ile arar.
-        
+
         Args:
             model_name: Model adı (display name veya real name)
-        
+
         Returns:
             Context uzunluğu (token cinsinden) veya None
         """
         # Direkt display_name ile ara
         if model_name in self._context_lengths:
             return self._context_lengths[model_name]
-        
+
         # real_name ile ara (reverse mapping ile display_name bul)
         display_names = self._reverse_mappings.get(model_name, [])
         for dn in display_names:
             if dn in self._context_lengths:
                 return self._context_lengths[dn]
-        
+
         return None
-    
+
     def get_capabilities(self, model_name: str) -> Optional[List[str]]:
         """
         Model için capabilities listesini döner ("completion", "tools", vb.).
@@ -540,28 +571,50 @@ class ModelMappingManager:
         # Direkt display_name ile ara
         if model_name in self._capabilities:
             return self._capabilities[model_name]
-        
+
         # real_name ile ara (reverse mapping ile display_name bul)
         display_names = self._reverse_mappings.get(model_name, [])
         for dn in display_names:
             if dn in self._capabilities:
                 return self._capabilities[dn]
-        
+
         return None
-    
+
     def get_all_context_lengths(self) -> Dict[str, int]:
         """Get all context lengths"""
         return self._context_lengths.copy()
-    
+
     async def reload(self):
         """Reload mappings from database"""
         self._cache_loaded = False
         await self._load_from_db()
-    
+
     async def invalidate_cache(self):
         """Invalidate cache (force reload from DB)"""
         self._cache_loaded = False
-    
+
+    @staticmethod
+    def _raise_on_conflict(display_name: str, siblings: Iterable[Any], node_ids: Iterable[int]) -> None:
+        """Refuse a mapping that would make the real name for some node ambiguous.
+
+        ``siblings`` are the OTHER mapping rows of the same display name. Two
+        global mappings, or two mappings pinned to the same node, would both
+        claim that node — and which real name it gets would depend on row order.
+        """
+        wanted = {int(n) for n in (node_ids or [])}
+        for other in siblings:
+            other_nodes = {n.id for n in (other.nodes or [])}
+            if not wanted and not other_nodes:
+                raise ValueError(
+                    f"'{display_name}' already has a mapping for all nodes (-> {other.real_name}). "
+                    "Pin one of the two mappings to specific nodes."
+                )
+            overlap = sorted(wanted & other_nodes)
+            if overlap:
+                raise ValueError(
+                    f"'{display_name}' is already mapped to {other.real_name} on node(s) {overlap}."
+                )
+
     async def create_or_update_mapping(
         self,
         display_name: str,
@@ -569,108 +622,71 @@ class ModelMappingManager:
         context_length: Optional[int] = None,
         capabilities: Optional[List[str]] = None,
         node_ids: Optional[List[int]] = None,
-    ) -> Dict[str, any]:
+    ) -> Dict[str, Any]:
         """
         Create or update a model mapping in database (upsert).
-        Var olan mapping'i günceller, yoksa yeni oluşturur.
+
+        A mapping is identified by ``display_name`` + ``real_name``: the same
+        pair updates the existing row, a new real name ADDS another mapping
+        for the display name.
+
+        Raises:
+            ValueError: the mapping would overlap another mapping of the same
+                display name (see ``_raise_on_conflict``), or names an unknown node.
         """
         from app.repositories.model_mapping_repository import ModelMappingRepository
         from app.database import async_session_maker
 
         async with async_session_maker() as session:
             repo = ModelMappingRepository(session)
+            rows = await repo.list_by_display_name(display_name)
+            existing = next((m for m in rows if m.real_name == real_name), None)
+            if node_ids is not None:
+                effective_node_ids = sorted({int(n) for n in node_ids})
+            else:
+                effective_node_ids = sorted({n.id for n in existing.nodes}) if existing else []
+            self._raise_on_conflict(
+                display_name, [m for m in rows if m is not existing], effective_node_ids
+            )
 
             mapping, is_new = await repo.upsert(display_name, real_name, node_ids, context_length, capabilities)
-
-            # Update local cache - önce eski reverse mapping'i temizle
-            old_real_name = self._mappings.get(display_name)
-            if old_real_name and old_real_name != real_name:
-                # Real name değiştiyse eski reverse mapping'den kaldır
-                if old_real_name in self._reverse_mappings:
-                    if display_name in self._reverse_mappings[old_real_name]:
-                        self._reverse_mappings[old_real_name].remove(display_name)
-                    if not self._reverse_mappings[old_real_name]:
-                        del self._reverse_mappings[old_real_name]
-
-            # Set new mapping
-            self._mappings[display_name] = real_name
-
-            # Update reverse mapping
-            if real_name not in self._reverse_mappings:
-                self._reverse_mappings[real_name] = []
-            if display_name not in self._reverse_mappings[real_name]:
-                self._reverse_mappings[real_name].append(display_name)
-
-            # Update context length cache
-            if context_length:
-                self._context_lengths[display_name] = context_length
-            elif display_name in self._context_lengths and context_length is None:
-                # context_length gönderilmediyse mevcut değeri koru (update'de)
-                pass
-
-            if node_ids is not None:
-                if node_ids:
-                    self._mapping_node_ids[display_name] = sorted(set(node_ids))
-                else:
-                    self._mapping_node_ids.pop(display_name, None)
-
-            # Save to cache file
-            self._save_to_cache_file()
-
-            action = "Created" if is_new else "Updated"
-            ctx_info = f" (ctx={context_length})" if context_length else ""
-            node_info = f" (nodes={node_ids})" if node_ids else ""
-            print(f"{action} mapping: {display_name} -> {real_name}{node_info}{ctx_info}")
-
-            nids = self._mapping_node_ids.get(display_name, [])
-            return {
+            response = {
                 "display_name": mapping.display_name,
                 "real_name": mapping.real_name,
-                "node_ids": nids,
+                "node_ids": effective_node_ids,
                 "context_length": mapping.context_length,
                 "capabilities": mapping.capabilities,
                 "created_at": mapping.created_at.isoformat() if mapping.created_at else None,
-                "is_new": is_new
+                "is_new": is_new,
             }
 
-    async def delete_mapping(self, display_name: str):
-        """Delete a model mapping from database"""
+        await self._load_from_db()
+        action = "Created" if is_new else "Updated"
+        print(f"{action} mapping: {display_name} -> {real_name} (nodes={effective_node_ids or 'all'})")
+        return response
+
+    async def delete_mapping(self, display_name: str, real_name: Optional[str] = None):
+        """Delete one mapping of a display name, or all of them when ``real_name`` is not given.
+
+        Raises:
+            ValueError: no such mapping.
+        """
         from app.repositories.model_mapping_repository import ModelMappingRepository
         from app.database import async_session_maker
 
         async with async_session_maker() as session:
             repo = ModelMappingRepository(session)
 
-            mapping = await repo.get_by_display_name(display_name)
+            mapping = await repo.get_by_display_name(display_name, real_name)
             if not mapping:
-                raise ValueError(f"Model mapping not found: {display_name}")
+                target = f"{display_name} -> {real_name}" if real_name else display_name
+                raise ValueError(f"Model mapping not found: {target}")
 
-            await repo.delete(display_name)
+            await repo.delete(display_name, real_name)
             await session.commit()
 
-            # Update local cache
-            real_name = self._mappings.get(display_name)
-            if real_name:
-                del self._mappings[display_name]
-
-                # Remove display_name from reverse mapping list
-                if real_name in self._reverse_mappings:
-                    if display_name in self._reverse_mappings[real_name]:
-                        self._reverse_mappings[real_name].remove(display_name)
-                    # If list becomes empty, remove the key
-                    if not self._reverse_mappings[real_name]:
-                        del self._reverse_mappings[real_name]
-
-            # Remove context length
-            if display_name in self._context_lengths:
-                del self._context_lengths[display_name]
-            if display_name in self._mapping_node_ids:
-                del self._mapping_node_ids[display_name]
-
-            # Save to cache file
-            self._save_to_cache_file()
-
-            print(f"Deleted mapping: {display_name}")
+        await self._load_from_db()
+        print(f"Deleted mapping: {display_name} -> {real_name or '(all)'}")
 
     async def update_mapping(
         self,
@@ -680,29 +696,58 @@ class ModelMappingManager:
         context_length: Optional[int] = None,
         capabilities: Optional[List[str]] = None,
         node_ids: Optional[List[int]] = None,
-    ) -> Dict[str, any]:
+        old_real_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Mevcut bir mapping'i güncelle. display_name de dahil tüm alanlar değiştirilebilir.
-        Cache'i de senkronize eder.
+
+        The row is identified by ``old_display_name`` + ``old_real_name``. When
+        ``old_real_name`` is not given: the row whose real name equals
+        ``real_name`` if there is one, else the display name's only mapping.
+
+        Raises:
+            ValueError: no such mapping, the display name has several mappings
+                and none was singled out, the new name pair already exists, or
+                the change would overlap another mapping of the display name.
         """
         from app.repositories.model_mapping_repository import ModelMappingRepository
         from app.database import async_session_maker
 
         async with async_session_maker() as session:
             repo = ModelMappingRepository(session)
-            mapping = await repo.get_by_display_name(old_display_name)
-            if not mapping:
+            rows = await repo.list_by_display_name(old_display_name)
+            if not rows:
                 raise ValueError(f"Model mapping not found: {old_display_name}")
 
-            # Eğer yeni display_name farklıysa ve zaten varsa hata at
-            if new_display_name and new_display_name != old_display_name:
-                existing = await repo.get_by_display_name(new_display_name)
-                if existing:
-                    raise ValueError(f"Display name already exists: {new_display_name}")
-                mapping.display_name = new_display_name
+            if old_real_name is not None:
+                mapping = next((m for m in rows if m.real_name == old_real_name), None)
+                if mapping is None:
+                    raise ValueError(f"Model mapping not found: {old_display_name} -> {old_real_name}")
+            else:
+                mapping = next((m for m in rows if m.real_name == real_name), None)
+                if mapping is None:
+                    if len(rows) > 1:
+                        raise ValueError(
+                            f"'{old_display_name}' has {len(rows)} mappings; "
+                            "name the one to change with old_real_name."
+                        )
+                    mapping = rows[0]
 
-            if real_name is not None:
-                mapping.real_name = real_name
+            target_display = new_display_name or old_display_name
+            target_real = real_name if real_name is not None else mapping.real_name
+            siblings = [
+                m for m in await repo.list_by_display_name(target_display) if m.id != mapping.id
+            ]
+            if any(m.real_name == target_real for m in siblings):
+                raise ValueError(f"Mapping already exists: {target_display} -> {target_real}")
+            if node_ids is not None:
+                effective_node_ids = sorted({int(n) for n in node_ids})
+            else:
+                effective_node_ids = sorted({n.id for n in mapping.nodes})
+            self._raise_on_conflict(target_display, siblings, effective_node_ids)
+
+            mapping.display_name = target_display
+            mapping.real_name = target_real
             if context_length is not None:
                 mapping.context_length = context_length
             if capabilities is not None:
@@ -713,55 +758,18 @@ class ModelMappingManager:
             await session.commit()
             await session.refresh(mapping)
 
-            # Cache güncelle — önce eski entry'leri temizle
-            old_real_name = self._mappings.get(old_display_name)
-            if old_real_name:
-                del self._mappings[old_display_name]
-                if old_real_name in self._reverse_mappings:
-                    if old_display_name in self._reverse_mappings[old_real_name]:
-                        self._reverse_mappings[old_real_name].remove(old_display_name)
-                    if not self._reverse_mappings[old_real_name]:
-                        del self._reverse_mappings[old_real_name]
-
-            if old_display_name in self._context_lengths:
-                del self._context_lengths[old_display_name]
-            if old_display_name in self._capabilities:
-                del self._capabilities[old_display_name]
-            self._mapping_node_ids.pop(old_display_name, None)
-
-            # Yeni değerleri cache'e ekle
-            final_display_name = new_display_name or old_display_name
-            self._mappings[final_display_name] = mapping.real_name
-
-            if mapping.real_name not in self._reverse_mappings:
-                self._reverse_mappings[mapping.real_name] = []
-            if final_display_name not in self._reverse_mappings[mapping.real_name]:
-                self._reverse_mappings[mapping.real_name].append(final_display_name)
-
-            if mapping.context_length:
-                self._context_lengths[final_display_name] = mapping.context_length
-            if mapping.capabilities:
-                self._capabilities[final_display_name] = mapping.capabilities
-
-            if node_ids is not None:
-                if node_ids:
-                    self._mapping_node_ids[final_display_name] = sorted(set(node_ids))
-                else:
-                    self._mapping_node_ids.pop(final_display_name, None)
-
-            self._save_to_cache_file()
-
-            print(f"Updated mapping: {old_display_name} -> {final_display_name}")
-
-            nids = sorted(set(node_ids)) if node_ids is not None else self._mapping_node_ids.get(final_display_name, [])
-            return {
+            response = {
                 "display_name": mapping.display_name,
                 "real_name": mapping.real_name,
-                "node_ids": nids,
+                "node_ids": effective_node_ids,
                 "context_length": mapping.context_length,
                 "capabilities": mapping.capabilities,
                 "created_at": mapping.created_at.isoformat() if mapping.created_at else None,
             }
+
+        await self._load_from_db()
+        print(f"Updated mapping: {old_display_name} -> {response['display_name']} ({response['real_name']})")
+        return response
 
     async def list_mappings(self):
         """List all model mappings from database"""
@@ -770,19 +778,7 @@ class ModelMappingManager:
 
         async with async_session_maker() as session:
             repo = ModelMappingRepository(session)
-            mappings = await repo.list_all()
-
-            return [
-                {
-                    "display_name": m.display_name,
-                    "real_name": m.real_name,
-                    "node_ids": sorted({n.id for n in m.nodes}) if m.nodes else [],
-                    "context_length": m.context_length,
-                    "capabilities": m.capabilities,
-                    "created_at": m.created_at.isoformat() if m.created_at else None
-                }
-                for m in mappings
-            ]
+            return [self._row_dict(m) for m in await repo.list_all()]
 
 
 # A group member may itself be a group; resolution recurses into the child

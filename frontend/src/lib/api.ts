@@ -246,8 +246,12 @@ export const modelMappingsApi = {
     adminFetch<ModelMapping>(`/admin/model-mappings/${encodeURIComponent(displayName)}`, {
       method: 'PUT', body: JSON.stringify(data),
     }),
-  delete: (displayName: string) =>
-    adminFetch<void>(`/admin/model-mappings/${encodeURIComponent(displayName)}`, { method: 'DELETE' }),
+  /** A display name can have several mappings; `realName` says which one to delete. */
+  delete: ({ displayName, realName }: { displayName: string; realName: string }) =>
+    adminFetch<void>(
+      `/admin/model-mappings/${encodeURIComponent(displayName)}?real_name=${encodeURIComponent(realName)}`,
+      { method: 'DELETE' },
+    ),
   invalidateCache: () =>
     adminFetch<void>('/admin/model-mappings/invalidate-cache', { method: 'POST' }),
 };
@@ -750,6 +754,8 @@ export interface ModelMapping {
 export interface CreateModelMapping {
   display_name: string;
   real_name: string;
+  /** Update only: the real name the mapping has now, to tell it apart from the display name's other mappings. */
+  old_real_name?: string;
   /** Empty or omitted = applies on all nodes */
   node_ids?: number[] | null;
   /** @deprecated use node_ids */

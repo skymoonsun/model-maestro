@@ -2,21 +2,27 @@
 
 Lets a test run the gateway's real SQLAlchemy statements (aggregates,
 filters, joins) against real rows without a live Postgres. JSONB columns are
-created as SQLite JSON, so tables such as ``nodes`` can be used directly;
-tables with ARRAY columns still need a stand-in passed through ``ddl=``.
+created as SQLite JSON, so tables such as ``nodes`` can be used directly.
+ARRAY columns can be created too but only ever hold NULL here (SQLite cannot
+bind a list): leave them unset, or pass a stand-in table through ``ddl=``.
 """
 
 from contextlib import asynccontextmanager
 from typing import Iterable
 
 from sqlalchemy import create_engine, text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
 
 
 @compiles(JSONB, "sqlite")
 def _jsonb_as_sqlite_json(element, compiler, **kw):
+    return "JSON"
+
+
+@compiles(ARRAY, "sqlite")
+def _array_as_sqlite_json(element, compiler, **kw):
     return "JSON"
 
 

@@ -98,6 +98,7 @@ For a more detailed setup guide, see [`docs/SETUP.md`](docs/SETUP.md).
 - **Admin Dashboard** — Next.js 16 panel for visual management of users, nodes, models, groups and audit logs.
 - **Model Mapping** — Translate display names (`gpt-oss:120b`) to real names (`gpt-oss:120b-cloud`) via PostgreSQL with JSON-file caching.
 - **Node-Scoped Model Mappings** — Bind a mapping to a specific node so the same display name can resolve to different real names on different backends.
+- **Several Mappings per Display Name** — One display name can map to a different real name on each node (`gpt-oss` → `gpt-oss:120b-cloud` on an Ollama node, `openai/gpt-oss-120b` on an OpenAI-compatible one). Requests are routed across all of those nodes and each node is sent the name it knows the model by.
 - **Node-Scoped Routing via Model Prefix** — Force a request to a specific node by prefixing the model name: `node:trmix:kimi-k2.6:latest` routes directly to the node with code `trmix`.
 - **Multi-Node Load Balancing** — Round-robin, weighted and priority-based strategies across Ollama and vLLM nodes.
 - **Antigravity Support** — Google v1internal API proxy via OAuth 2.0. Access Gemini and Claude models through Google's infrastructure as a first-class provider alongside Ollama and vLLM.
@@ -529,14 +530,46 @@ curl -X POST http://localhost:8000/admin/model-mappings \
     "capabilities": ["completion", "tools"]
   }'
 
+# Map the SAME display name to another real name on other nodes
+# (a mapping is identified by display_name + real_name, so this adds a second one)
+curl -X POST http://localhost:8000/admin/model-mappings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "display_name": "gpt-oss:120b",
+    "real_name": "openai/gpt-oss-120b",
+    "node_ids": [4, 5]
+  }'
+
+# Change one of them: old_real_name says which mapping is meant
+curl -X PUT http://localhost:8000/admin/model-mappings/gpt-oss:120b \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "display_name": "gpt-oss:120b",
+    "real_name": "openai/gpt-oss-120b-turbo",
+    "old_real_name": "openai/gpt-oss-120b"
+  }'
+
 # List
 curl http://localhost:8000/admin/model-mappings \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 
-# Delete
+# Delete one mapping of a display name ...
+curl -X DELETE "http://localhost:8000/admin/model-mappings/gpt-oss:120b?real_name=openai/gpt-oss-120b" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# ... or every mapping of it
 curl -X DELETE http://localhost:8000/admin/model-mappings/gpt-oss:120b \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
+
+How several mappings of one display name are resolved:
+
+- A mapping with `node_ids` applies on those nodes; a mapping without applies on every node. On a node that has its own mapping, that one wins over the all-nodes mapping.
+- When every mapping is pinned to nodes, the display name is routed only to those nodes.
+- To keep the real name for a node unambiguous, a display name can have **one** all-nodes mapping, and a node can appear in only one of its mappings. Anything else is rejected with `400`.
+- The first mapping that has a context length (or capabilities) describes the display name in model lists.
 
 **Nodes**
 

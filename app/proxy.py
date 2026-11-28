@@ -1732,7 +1732,7 @@ class OllamaProxy:
         routing_catalog_names: Optional[List[str]] = None,
     ) -> Tuple[List[Dict[str, Any]], str]:
         """
-        Nodes that advertise this model under either the mapped real name or the client/display name.
+        Nodes that advertise this model under any of its mapped real names or the client/display name.
 
         Using only the first successful lookup misses nodes whose catalog uses the other spelling
         (e.g. display ``deepseek-v4-pro`` vs real ``deepseek-v4-pro:cloud``).
@@ -1761,8 +1761,9 @@ class OllamaProxy:
             # not serve the model: they answer 404 and bury the real error.
             if label != model_name and own_count:
                 break
-            real_label = model_mapper.get_real_model_name(label)
-            for v in (label, real_label):
+            # A display name may map to several real names (one per node, say):
+            # ask for every one of them, not just the primary.
+            for v in (label, *model_mapper.get_all_real_names(label)):
                 if not v or v in seen_strings:
                     continue
                 seen_strings.add(v)

@@ -324,13 +324,17 @@ async def create_or_update_model_mapping(
     """
     Create or update a model mapping (Admin only).
 
-    Eğer display_name zaten mevcutsa günceller, yoksa yeni oluşturur.
+    Bir mapping display_name + real_name çiftiyle tanınır: aynı çift varsa
+    güncellenir; display_name aynı, real_name farklıysa o display_name'e İKİNCİ
+    bir mapping eklenir (aynı model farklı node'larda farklı adla). Bir
+    display_name'in tüm node'lara uygulanan tek bir mapping'i olabilir ve bir
+    node yalnız bir mapping'inde yer alabilir; aksi 400 döner.
 
     Request body:
     {
         "display_name": "glm-5:cloud",
         "real_name": "glm-5:cloud",
-        "node_id": 1,             // Opsiyonel: NULL = global (tüm node'lar)
+        "node_ids": [1],          // Opsiyonel: boş = global (tüm node'lar)
         "context_length": "198K"  // Opsiyonel: "128K", "256K", "1M", "32768"
     }
 
@@ -382,11 +386,15 @@ async def update_model_mapping(
     """
     Update an existing model mapping including its display name (Admin only).
 
+    A display name can have several mappings; ``old_real_name`` says which one
+    is meant. It may be left out when the display name has a single mapping.
+
     Request body:
     {
         "display_name": "yeni-isim:latest",
         "real_name": "yeni-isim:cloud",
-        "node_id": 1,
+        "old_real_name": "eski-isim:cloud",
+        "node_ids": [1],
         "context_length": "198K"
     }
     """
@@ -409,6 +417,7 @@ async def update_model_mapping(
             ctx_length_tokens,
             request.capabilities,
             request.node_ids,
+            old_real_name=request.old_real_name,
         )
 
         return await _model_mapping_dict_to_response(mapping)
@@ -421,16 +430,20 @@ async def update_model_mapping(
 @router.delete("/model-mappings/{display_name}", status_code=204, tags=["Admin - Model Mapping"])
 async def delete_model_mapping(
     display_name: str,
+    real_name: Optional[str] = None,
     admin: str = Depends(verify_admin)
 ):
     """
     Delete a model mapping (Admin only).
-    
+
+    A display name can have several mappings. ``?real_name=`` deletes that
+    one; without it every mapping of the display name is deleted.
+
     Note: This does not affect user model assignments.
     Cache is automatically reloaded after deletion.
     """
     try:
-        await model_mapper.delete_mapping(display_name)
+        await model_mapper.delete_mapping(display_name, real_name)
         # Cache is automatically updated in delete_mapping
         return None
     except ValueError as e:

@@ -660,7 +660,7 @@ async def model_keep_warm_task():
                 # Fall back to mapped real names that are still available in node_models
                 await model_mapper.ensure_loaded()
                 seen: set[str] = set()
-                for real_name in model_mapper._mappings.values():
+                for real_name in model_mapper.all_real_names():
                     if not real_name or real_name in seen:
                         continue
                     if real_name not in db_available:

@@ -34,6 +34,7 @@ async def _pool(model_name, routing_catalog_names, real_names=None):
     with patch("app.node_manager.node_manager.get_nodes_for_model", AsyncMock(side_effect=_nodes_for)), \
             patch("app.proxy.model_mapper") as mapper:
         mapper.get_real_model_name.side_effect = lambda n: real_names.get(n, n)
+        mapper.get_all_real_names.side_effect = lambda n: [real_names.get(n, n)]
         nodes, _ = await proxy._gather_nodes_for_model_candidates(
             model_name, routing_catalog_names=routing_catalog_names,
         )
@@ -60,3 +61,53 @@ async def test_member_without_own_nodes_still_uses_the_group_alias_pool():
 @pytest.mark.asyncio
 async def test_a_plain_model_request_is_unaffected():
     assert await _pool("kimi-k25", None) == [4]
+
+
+# --- a display name with several mappings -------------------------------------
+
+def _mapper(*rows):
+    from app.config import ModelMappingManager
+
+    mapper = ModelMappingManager()
+    mapper._index_rows([
+        {"display_name": d, "real_name": r, "node_ids": list(n), "context_length": None, "capabilities": None}
+        for d, r, n in rows
+    ])
+    return mapper
+
+
+@pytest.mark.asyncio
+async def test_nodes_are_found_under_every_real_name_of_a_display_name():
+    mapper = _mapper(("glm-5", "glm-5:cloud", [7]), ("glm-5", "kimi-k25", [4]))
+    proxy = OllamaProxy()
+
+    with patch("app.node_manager.node_manager.get_nodes_for_model", AsyncMock(side_effect=_nodes_for)), \
+            patch("app.proxy.model_mapper", mapper):
+        nodes, primary_real = await proxy._gather_nodes_for_model_candidates("glm-5")
+
+    assert sorted(n["node_id"] for n in nodes) == [4, 7]
+    assert primary_real == "glm-5:cloud"
+
+
+@pytest.mark.asyncio
+async def test_request_body_names_the_model_as_the_chosen_node_knows_it():
+    mapper = _mapper(("glm-5", "glm-5:cloud", [7]), ("glm-5", "kimi-k25", [4]))
+    proxy = OllamaProxy()
+    body = {"model": "glm-5:cloud", "messages": []}
+
+    with patch("app.proxy.model_mapper", mapper), \
+            patch.object(proxy, "_resolve_selected_node_id", AsyncMock(return_value=4)):
+        rebound = await proxy._rebind_body_to_node(body, {"model": "glm-5"}, "https://llm/kimi/v1")
+
+    assert rebound["model"] == "kimi-k25"
+
+
+def test_routing_of_a_multi_mapped_name_is_limited_to_its_pinned_nodes():
+    mapper = _mapper(("glm-5", "glm-5:cloud", [7]), ("glm-5", "kimi-k25", [4]))
+    proxy = OllamaProxy()
+
+    with patch("app.proxy.model_mapper", mapper):
+        allowed, _ = proxy._prepare_routing_allowed({"model": "glm-5"}, "glm-5")
+
+    assert sorted(allowed) == [4, 7]
+

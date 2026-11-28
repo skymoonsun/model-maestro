@@ -42,10 +42,11 @@ async def run(session):
     """Model mapping'leri ekle (var olanları atla)"""
     count = 0
     for m in MODEL_MAPPINGS:
+        # A display name may have several mappings by now; any one means "seeded".
         existing = await session.execute(
-            select(ModelMapping).where(ModelMapping.display_name == m["display_name"])
+            select(ModelMapping.id).where(ModelMapping.display_name == m["display_name"]).limit(1)
         )
-        if existing.scalar_one_or_none():
+        if existing.first() is not None:
             continue
 
         session.add(ModelMapping(

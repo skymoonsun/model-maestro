@@ -50,7 +50,7 @@ class ModelMapping(Base):
     __tablename__ = "model_mappings"
 
     id = Column(Integer, primary_key=True, index=True)
-    display_name = Column(String(255), unique=True, nullable=False, index=True)
+    display_name = Column(String(255), nullable=False, index=True)  # not unique: one row per (display_name, real_name)
     real_name = Column(String(255), nullable=False)
     context_length = Column(Integer, nullable=True)  # Context window size in tokens (e.g., 131072 for 128K)
     capabilities = Column(ARRAY(String), nullable=True)  # ["completion", "tools", "thinking", "vision"]
@@ -58,6 +58,12 @@ class ModelMapping(Base):
 
     # Relationships
     nodes = relationship("OllamaNode", secondary=model_mapping_nodes)
+
+    # A display name may map to several real names (one per node, say), but
+    # the same pair is stored once.
+    __table_args__ = (
+        UniqueConstraint('display_name', 'real_name', name='uq_model_mappings_display_real'),
+    )
 
     def __repr__(self):
         ctx = f", ctx={self.context_length}" if self.context_length else ""
