@@ -235,8 +235,11 @@ model_mappings
 
 model_groups
 ├── name (PK)
-├── strategy
+├── strategy (round_robin | weighted | priority | flow | auto)
 ├── description
+├── flow_config (JSONB, the graph of the flow strategy)
+├── auto_rules (JSONB) + auto_max_input_tokens, auto_daily_request_cap
+├── content_categories (JSONB) + router_model (content / semantic routers of the flow)
 └── created_at
 
 model_group_members

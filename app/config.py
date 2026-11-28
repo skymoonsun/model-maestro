@@ -40,6 +40,13 @@ class Settings(BaseSettings):
     # How long routing traces of flow groups are kept.
     routing_trace_retention_days: int = 14
 
+    # Routing by what a request is about (content / semantic routers of a flow).
+    # The request waits for the classifier, so the wait is bounded; without an
+    # answer in time it is routed as "no category".
+    content_router_timeout_sec: float = 8.0
+    # Embedding model of a semantic router that names none itself.
+    routing_embed_model: str = "nomic-embed-text"
+
     class Config:
         env_file = ".env"
         case_sensitive = False
@@ -905,10 +912,12 @@ class ModelGroupManager:
                 for group in groups:
                     members = await repo.get_members_by_group_name(group.name)
                     active_members = [m for m in members if m.is_active]
+                    routing = self._routing_settings(group)
                     self._groups[group.name] = {
                         "group": group,
                         "members": active_members,
-                        "flow": self._parse_flow(group, members),
+                        "routing": routing,
+                        "flow": self._parse_flow(group, members, routing),
                     }
                     all_member_ids.extend(m.id for m in active_members)
 
@@ -935,7 +944,19 @@ class ModelGroupManager:
             self._member_node_prio = {}
 
     @staticmethod
-    def _parse_flow(group: Any, members: List[Any]) -> Optional[Any]:
+    def _routing_settings(group: Any) -> Dict[str, Any]:
+        """What the content / semantic routers of the group's flow work with."""
+        from app.content_routing import validate_categories
+
+        categories, _ = validate_categories(getattr(group, "content_categories", None))
+        model = getattr(group, "router_model", None)
+        return {
+            "categories": categories,
+            "router_model": model.strip() if isinstance(model, str) and model.strip() else None,
+        }
+
+    @staticmethod
+    def _parse_flow(group: Any, members: List[Any], routing: Optional[Dict[str, Any]] = None) -> Optional[Any]:
         """The group's flow, ready to be walked — only when the group uses the flow strategy.
 
         A stored flow that no longer validates (it should not happen: flows
@@ -948,9 +969,15 @@ class ModelGroupManager:
         if not isinstance(raw, dict):
             return None
         try:
+            from app.content_routing import category_names
             from app.flow_schema import validate_flow_config
 
-            return validate_flow_config(raw, {m.id for m in members})
+            routing = routing or {}
+            return validate_flow_config(
+                raw, {m.id for m in members},
+                category_names=category_names(routing.get("categories")),
+                has_router_model=bool(routing.get("router_model")),
+            )
         except Exception as e:  # noqa: BLE001
             print(f"[ModelGroupManager] Flow of group '{getattr(group, 'name', '?')}' is not usable: {e}")
             return None
@@ -982,6 +1009,16 @@ class ModelGroupManager:
             "max_input_tokens": positive(getattr(group, "auto_max_input_tokens", None)),
             "daily_request_cap": positive(getattr(group, "auto_daily_request_cap", None)),
         }
+
+    def routing_settings(self, group_name: Optional[str]) -> Optional[Dict[str, Any]]:
+        """The categories and classifier model of a group, or None when there is no such group.
+
+        ``{"categories": [{"name", "description"}], "router_model": name or None}``
+        """
+        entry = self._groups.get(group_name) if group_name else None
+        if not entry:
+            return None
+        return entry.get("routing") or {"categories": [], "router_model": None}
 
     def get_flow(self, group_name: Optional[str]) -> Optional[Any]:
         """The validated flow of a group that uses the flow strategy, else None."""

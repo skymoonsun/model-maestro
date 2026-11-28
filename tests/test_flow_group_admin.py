@@ -297,3 +297,128 @@ async def test_simulation_works_for_a_group_without_a_flow_and_fails_for_no_grou
         await admin_groups.simulate_model_group("missing", admin_groups.SimulateRequest(prompt="hi"), admin="root")
     assert exc.value.status_code == 404
 
+
+# --- routing by what a request is about ---------------------------------------
+
+CATEGORIES = [{"name": "code", "description": "Programming"}, {"name": "legal", "description": "Contracts"}]
+
+
+def _content_flow(big, small, **router):
+    return {
+        "nodes": [{"id": "in", "type": "entry"},
+                  {"id": "c", "type": "router", "router": "content", **router},
+                  {"id": "big", "type": "member", "member_id": big},
+                  {"id": "small", "type": "member", "member_id": small}],
+        "edges": [{"id": "e0", "from": "in", "to": "c", "kind": "route"},
+                  {"id": "e1", "from": "c", "to": "big", "kind": "route", "when": {"category": "code"}},
+                  {"id": "e2", "from": "c", "to": "small", "kind": "route", "when": {"category": "legal"}}],
+    }
+
+
+async def _refused(name, **fields):
+    with pytest.raises(HTTPException) as exc:
+        await _update(name, **fields)
+    assert exc.value.status_code == 422
+    return exc.value.detail
+
+
+@pytest.mark.asyncio
+async def test_categories_and_the_classifier_model_are_stored_returned_and_can_be_cleared(session):
+    await _group()
+
+    saved = await _update("fast", router_model=" router-model ", content_categories=[
+        {"name": " code ", "description": "Programming", "junk": 1}, {"name": "legal", "description": "Contracts"}])
+    kept = await _update("fast", description="unrelated edit")
+    cleared = await _update("fast", router_model=None, content_categories=None)
+
+    assert (saved.router_model, saved.content_categories) == ("router-model", CATEGORIES)
+    assert (kept.router_model, kept.content_categories) == ("router-model", CATEGORIES)
+    assert (cleared.router_model, cleared.content_categories) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_malformed_categories_are_refused(session):
+    await _group()
+
+    detail = await _refused("fast", content_categories=[{"name": "a"}, {"name": "A"}])
+
+    assert "duplicate" in " ".join(detail["content_categories"])
+
+
+@pytest.mark.asyncio
+async def test_a_content_router_needs_the_groups_categories_and_a_classifier(session):
+    big, small = await _group()
+    flow = _content_flow(big, small)
+
+    no_categories = await _refused("fast", flow_config=flow, router_model="router-model")
+    no_classifier = await _refused("fast", flow_config=flow, content_categories=CATEGORIES)
+    together = await _update("fast", strategy="flow", flow_config=flow,
+                             content_categories=CATEGORIES, router_model="router-model")
+
+    assert "categories" in " ".join(no_categories["flow_config"])
+    assert "classifier model" in " ".join(no_classifier["flow_config"])
+    assert together.flow_config == flow and together.strategy == "flow"
+
+
+@pytest.mark.asyncio
+async def test_a_category_or_classifier_the_flow_relies_on_cannot_be_taken_away(session):
+    big, small = await _group()
+    await _update("fast", strategy="flow", flow_config=_content_flow(big, small),
+                  content_categories=CATEGORIES, router_model="router-model")
+
+    without_legal = await _refused("fast", content_categories=CATEGORIES[:1])
+    without_classifier = await _refused("fast", router_model=None)
+    own_classifier = await _update("fast", router_model=None,
+                                   flow_config=_content_flow(big, small, router_model="tiny-classifier"))
+
+    assert "unknown category 'legal'" in " ".join(without_legal["flow_config"])
+    assert "classifier model" in " ".join(without_classifier["flow_config"])
+    assert (own_classifier.router_model, own_classifier.content_categories) == (None, CATEGORIES)
+
+
+@pytest.mark.asyncio
+async def test_the_manager_hands_the_flow_its_categories_and_classifier(session):
+    big, small = await _group()
+    await _update("fast", strategy="flow", flow_config=_content_flow(big, small),
+                  content_categories=CATEGORIES, router_model="router-model")
+    await _group("plain", members=("other",))
+
+    assert model_group_manager.routing_settings("fast") == {"categories": CATEGORIES, "router_model": "router-model"}
+    assert model_group_manager.routing_settings("plain") == {"categories": [], "router_model": None}
+    assert model_group_manager.routing_settings("missing") is None
+    assert model_group_manager.get_flow("fast") is not None  # the flow is checked against the group's categories
+
+
+class _Classifier:
+    """Stands in for the gateway's own proxy: the classifier model answers with a fixed category."""
+
+    def __init__(self, answer):
+        self.answer, self.calls = answer, []
+
+    async def proxy_request(self, **kwargs):
+        self.calls.append(kwargs)
+        return {"choices": [{"message": {"role": "assistant", "content": self.answer}}]}
+
+
+@pytest.mark.asyncio
+async def test_a_group_routes_by_content_and_the_simulation_shows_why(session, monkeypatch):
+    import app.proxy as proxy_module
+
+    big, small = await _group()
+    await _update("fast", strategy="flow", flow_config=_content_flow(big, small),
+                  content_categories=CATEGORIES, router_model="router-model")
+    classifier = _Classifier("legal")
+    monkeypatch.setattr(proxy_module, "ollama_proxy", classifier)
+
+    resolved = await model_group_manager.resolve_model_with_metadata(
+        "fast", {"model": "fast", "messages": [{"role": "user", "content": "review my contract"}]})
+    simulated = await admin_groups.simulate_model_group(
+        "fast", admin_groups.SimulateRequest(prompt="review my contract"), admin="root")
+
+    assert resolved[0] == "small" and simulated.resolved_model == "small"
+    assert simulated.steps == [
+        {"type": "classify", "router": "c", "kind": "content", "model": "router-model", "label": "legal"},
+        {"type": "pick", "path": ["in", "c", "small"], "model": "small"},
+    ]
+    assert [call["data"]["model"] for call in classifier.calls] == ["router-model", "router-model"]
+

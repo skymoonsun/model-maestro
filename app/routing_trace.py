@@ -42,8 +42,8 @@ def begin(group: str, strategy: str, username: Optional[str], context: Dict[str,
     trace.update(begun=True, group_name=group, strategy=strategy, username=username, context=context)
 
 
-def add(kind: str, **fields: Any) -> None:
-    """Record one routing decision."""
+def add(kind: str, /, **fields: Any) -> None:
+    """Record one routing decision. ``kind`` is positional-only so that a step may carry a field of that name."""
     trace = _current.get()
     if trace is None or not trace["begun"] or trace["finished"] or len(trace["steps"]) >= MAX_STEPS:
         return

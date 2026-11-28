@@ -41,7 +41,7 @@ from app.user_manager import user_manager
 from app.auth import get_current_user
 from app.google_proxy import proxy_antigravity_request
 from app.services import attempt_trail
-from app import auto_model, flow_routing, routing_trace
+from app import auto_model, flow_routing, internal_calls, routing_trace
 from app.node_credentials import CredentialUnavailable, resolve_node_secrets, routing_node_dict
 from app.ollama_openai_bridge import (
     OpenAIStreamToOllama,
@@ -3055,6 +3055,11 @@ class OllamaProxy:
         routing_trace.start()
         started = time.monotonic()
         _group_fallback_ok_ctx.set(True)  # the inner flow narrows it for direct requests
+        # Body keys that start with "_" are routing's own state. Whatever is
+        # there on the way in came from the client (several endpoints hand
+        # over the body as it was sent) and would let it pin nodes or forge
+        # that state: drop it before anything reads it.
+        data = _strip_internal_for_wire(data)
 
         def close_trace(status_code: int) -> None:
             routing_trace.finish(status_code, int((time.monotonic() - started) * 1000))
@@ -3379,7 +3384,12 @@ class OllamaProxy:
         # scoped). Transparent to the end user; applied only to text-generation
         # endpoints. Matches on: mapping=display_name (post group-resolution),
         # model=real_name, group=original group, node=selected node id/name/code.
-        if data and endpoint in ("/v1/chat/completions", "/api/chat", "/api/generate"):
+        # A call the gateway makes for itself (a routing classifier) is left
+        # alone: an admin's prompt would change what the classifier is asked.
+        if (
+            data and endpoint in ("/v1/chat/completions", "/api/chat", "/api/generate")
+            and not internal_calls.inside_internal_call()
+        ):
             mapping_display = routing_snapshot.get('model') or routing_snapshot.get('name')
             try:
                 from app.services.system_prompt_service import system_prompt_service

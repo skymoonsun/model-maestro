@@ -992,6 +992,11 @@ class ModelGroupUpdateRequest(BaseModel):
     auto_rules: Optional[List[Dict[str, Any]]] = None
     auto_max_input_tokens: Optional[int] = Field(default=None, ge=1)
     auto_daily_request_cap: Optional[int] = Field(default=None, ge=1)
+    # Content / semantic routers of the flow (app/content_routing.py): the
+    # categories, [{"name", "description"}], and the classifier model. Same
+    # rule again: left out = unchanged, explicit null = removed.
+    content_categories: Optional[List[Dict[str, Any]]] = None
+    router_model: Optional[str] = Field(default=None, max_length=255)
 
 
 class ModelGroupMemberResponse(BaseModel):
@@ -1042,6 +1047,8 @@ class ModelGroupDetailResponse(BaseModel):
     auto_rules: Optional[List[Dict[str, Any]]] = None
     auto_max_input_tokens: Optional[int] = None
     auto_daily_request_cap: Optional[int] = None
+    content_categories: Optional[List[Dict[str, Any]]] = None
+    router_model: Optional[str] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     members: List[ModelGroupMemberResponse] = []

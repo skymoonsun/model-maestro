@@ -491,6 +491,11 @@ class ModelGroup(Base):
     auto_rules = Column(JSONB, nullable=True)
     auto_max_input_tokens = Column(Integer, nullable=True)  # ceiling on one request's estimated input
     auto_daily_request_cap = Column(Integer, nullable=True)  # requests per user per day
+    # Routing by what a request is about (content / semantic routers of the
+    # flow, app/content_routing.py): the categories a request can fall into,
+    # [{"name", "description"}], and the model that names one.
+    content_categories = Column(JSONB, nullable=True)
+    router_model = Column(String(255), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 

@@ -112,7 +112,7 @@ For a more detailed setup guide, see [`docs/SETUP.md`](docs/SETUP.md).
 - **Cursor AI Support** — Connect Cursor API keys via the `cursor` node type. Automatically routes OpenAI-compatible requests to Cursor's backend (StandardAgents proxy or Cursor directly) with health checks and model discovery.
 - **Public Tunnel** — One-click Cloudflare (quick or named tunnel) and ngrok integration to expose your local API publicly without manual setup.
 - **Model Groups** — Group models into logical units with fallback chains. Requests dynamically resolve to the best member based on capability tags (vision, tools) and strategy.
-- **Flow Routing** — A model group can be routed by a flow: a small graph in which routers send a request to a member by rule (input size, tools, vision, streaming, caller), by score (latency, load, error rate or cost), by weighted or canary split, or in turn — and status edges say where a request goes when a member fails with a given status, including retrying it with a delay and cooling it down.
+- **Flow Routing** — A model group can be routed by a flow: a small graph in which routers send a request to a member by rule (input size, tools, vision, streaming, caller), by score (latency, load, error rate or cost), by weighted or canary split, in turn, or by what the request is about (a classifier model or embeddings sort it into categories you define) — and status edges say where a request goes when a member fails with a given status, including retrying it with a delay and cooling it down.
 - **Auto Strategy** — The simple alternative to a flow: a short ordered list of rules (`is_vision`, `input_tokens_gte`) picks the member, with an optional ceiling on a request's input size and a per-user daily request cap for the group.
 - **Routing Traces and Simulation** — Every request routed by a flow or auto group leaves a trace of the path it took and every retry or hand-over on the way; a simulate endpoint shows where a request would go without sending it.
 - **Node Health Management** — Automatic health checks, model discovery and availability tracking for Ollama, vLLM, Antigravity, Bedrock **and Cursor** nodes.
@@ -702,10 +702,48 @@ curl -X PUT http://localhost:8000/admin/model-groups/fast \
 ```
 
 - **Nodes:** one `entry`, `router`s and `member`s (`member_id` is the id of a member of this group).
-- **Routers:** `rule` (edges with `conditions` on `input_chars`, `message_count`, `has_vision`, `has_tools`, `stream`, `username`, plus exactly one `else` edge), `score` (`score_metric`: `latency`, `load`, `error_rate` or `cost` — the member's `cost_per_1m`), `weighted` / `canary` (`when.weight`), `round_robin`.
+- **Routers:** `rule` (edges with `conditions` on `input_chars`, `message_count`, `has_vision`, `has_tools`, `stream`, `username`, plus exactly one `else` edge), `score` (`score_metric`: `latency`, `load`, `error_rate` or `cost` — the member's `cost_per_1m`), `weighted` / `canary` (`when.weight`), `round_robin`, `content` / `semantic` (see below).
 - **Status edges** leave a member: `when.codes` lists the statuses they answer to (`"4xx"` / `"5xx"` or numbers; none = any failure) and `when.node_scope` can limit them to failures on given nodes. An edge back to the same member retries it; its `action` sets how often, the pause, and a cooldown afterwards. A node that cannot be reached counts as 503.
 - After a failure the flow decides who is next. When it has nowhere left to go — no matching edge, and `default_target` already used — the request fails; the group's other members are **not** tried.
 - A flow is validated when saved (`422` with every problem). An unfinished flow may be stored while the group uses another strategy; switching to `flow` needs one in which a member can be reached from the entry.
+
+**Routing by what a request is about**
+
+```bash
+# Categories and the classifier model belong to the group; the flow's router uses them
+curl -X PUT http://localhost:8000/admin/model-groups/smart \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "strategy": "flow",
+    "router_model": "small-fast-model",
+    "content_categories": [
+      {"name": "code", "description": "Programming, debugging, reviewing code"},
+      {"name": "legal", "description": "Contracts, regulation, compliance"}
+    ],
+    "flow_config": {
+      "nodes": [
+        {"id": "in", "type": "entry"},
+        {"id": "topic", "type": "router", "router": "content"},
+        {"id": "coder", "type": "member", "member_id": 1},
+        {"id": "careful", "type": "member", "member_id": 2},
+        {"id": "general", "type": "member", "member_id": 3}
+      ],
+      "edges": [
+        {"id": "e0", "from": "in", "to": "topic", "kind": "route"},
+        {"id": "e1", "from": "topic", "to": "coder", "kind": "route", "when": {"category": "code"}},
+        {"id": "e2", "from": "topic", "to": "careful", "kind": "route", "when": {"category": "legal"}},
+        {"id": "e3", "from": "topic", "to": "general", "kind": "route"}
+      ]
+    }
+  }'
+```
+
+- A **`content`** router asks a chat model (the node's `router_model`, else the group's) to name the category of the last user message. A **`semantic`** router compares the message with every category by embedding (the node's `router_model`, else `ROUTING_EMBED_MODEL`) and takes the nearest; `semantic_threshold` (-1 to 1) is the least similarity that still counts. Category embeddings are computed once and kept in memory.
+- Edges of such a router carry `when.category`. One edge may leave it out: it takes every request that got no category — the classifier failed, timed out (`CONTENT_ROUTER_TIMEOUT_SEC`, default 8) or named none — or whose category has no edge. Without such an edge those requests take the router's first edge.
+- The model is asked only when a request reaches the router, once per request (a failover that passes the router again reuses the answer), and the answer is in the trace as a `classify` step. Simulating such a group asks the model for real.
+- The gateway makes this call itself, in process: it needs no token, is not counted against a user, and admin system prompts are not applied to it. `router_model` can be any model or group the gateway serves.
+- A category that an edge uses cannot be removed, and a `content` router needs a classifier model on the node or the group; both are checked whenever the flow, the categories or the model change.
 
 **Auto strategy, traces and simulation**
 
@@ -737,7 +775,7 @@ curl "http://localhost:8000/admin/model-groups/auto/routing-traces?limit=50" \
 
 - **Auto rules** are tried in order; the first that matches the request and names an active member wins, otherwise the group uses its priority order. Input size is an estimate (about four characters per token).
 - **Limits:** input over `auto_max_input_tokens` is refused with `413`; a user past `auto_daily_request_cap` gets `429`. An oversized request does not use up the daily allowance. Without Redis the daily cap is not enforced.
-- **Traces** are kept for `ROUTING_TRACE_RETENTION_DAYS` (default 14) and exist for `flow` and `auto` groups. A trace lists the first pick with its path, each `retry`, `cooldown`, `goto`, `default` and `give_up`, the final status and the last member tried.
+- **Traces** are kept for `ROUTING_TRACE_RETENTION_DAYS` (default 14) and exist for `flow` and `auto` groups. A trace lists the first pick with its path, each `classify`, `retry`, `cooldown`, `goto`, `default` and `give_up`, the final status and the last member tried.
 
 **System Prompts**
 

@@ -380,3 +380,79 @@ async def test_provider_specific_proxies_never_see_the_gateways_own_keys(monkeyp
 
     assert seen["model"] == "m"
     assert not [key for key in seen if key.startswith("_")]
+
+
+# --- routing by what the request is about -------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_request_is_classified_by_a_model_called_through_the_gateway_itself(session, monkeypatch):
+    """The classifier is asked in process, as a request of the gateway's own — and the user's request is none the worse."""
+    import asyncio
+
+    import app.proxy as proxy_module
+    from app import routing_trace
+    from app.services.system_prompt_service import system_prompt_service
+
+    await admin_groups.create_model_group(ModelGroupCreateRequest(name="fast"), admin="root")
+    ids = {}
+    for name in ("big", "small"):
+        added = await admin_groups.add_group_member(
+            "fast", ModelGroupMemberRequest(model_display_name=name), admin="root")
+        ids[name] = added.id
+    await admin_groups.update_model_group("fast", ModelGroupUpdateRequest(
+        strategy="flow", router_model="router-model",
+        content_categories=[{"name": "code", "description": "Programming"},
+                            {"name": "legal", "description": "Contracts"}],
+        flow_config={
+            "nodes": [{"id": "in", "type": "entry"}, {"id": "c", "type": "router", "router": "content"},
+                      {"id": "big", "type": "member", "member_id": ids["big"]},
+                      {"id": "small", "type": "member", "member_id": ids["small"]}],
+            "edges": [{"id": "e0", "from": "in", "to": "c", "kind": "route"},
+                      {"id": "e1", "from": "c", "to": "big", "kind": "route", "when": {"category": "code"}},
+                      {"id": "e2", "from": "c", "to": "small", "kind": "route", "when": {"category": "legal"}}],
+        }), admin="root")
+
+    proxy = OllamaProxy()
+    dispatched, prompted, stored = [], [], []
+
+    async def noop(*a, **kw):
+        return None
+
+    async def select_node(model_name, **kw):
+        return ("http://node:11434", None, "ollama", None, False)
+
+    async def dispatch(**kw):
+        dispatched.append(kw)
+        if kw["data"]["model"] == "router-model":
+            return {"choices": [{"message": {"role": "assistant", "content": "legal"}}]}
+        return {"message": {"role": "assistant", "content": "the answer"}}
+
+    async def apply_to_request(data, **kw):
+        prompted.append(kw["mapping"])
+        return data
+
+    async def persist(row):
+        stored.append(row)
+
+    monkeypatch.setattr(proxy_module, "ollama_proxy", proxy)
+    monkeypatch.setattr(proxy, "_ensure_mappings_loaded", noop)
+    monkeypatch.setattr(proxy, "_select_node_url", select_node)
+    monkeypatch.setattr(proxy, "_resolve_selected_node", noop)
+    monkeypatch.setattr(proxy, "_non_streaming_with_failover", dispatch)
+    monkeypatch.setattr(system_prompt_service, "apply_to_request", apply_to_request)
+    monkeypatch.setattr(routing_trace, "_persist", persist)
+
+    await proxy.proxy_request(
+        method="POST", endpoint="/api/chat", data=_chat("is this clause enforceable"), username="alice")
+    await asyncio.sleep(0.05)  # the trace is stored in the background
+
+    classifier_call, user_call = dispatched
+    assert classifier_call["data"]["model"] == "router-model" and classifier_call["username"] is None
+    assert classifier_call["data"]["messages"][-1] == {"role": "user", "content": "is this clause enforceable"}
+    assert user_call["data"]["model"] == "small" and user_call["username"] == "alice"
+    assert prompted == ["small"]  # admin prompts go to the user's request only
+    (trace,) = stored  # the user's request; the classifier call routed through no group
+    assert (trace["group_name"], trace["username"], trace["selected_model"]) == ("fast", "alice", "small")
+    assert [step["type"] for step in trace["path"]] == ["classify", "pick"]
+    assert trace["path"][0]["label"] == "legal"
+

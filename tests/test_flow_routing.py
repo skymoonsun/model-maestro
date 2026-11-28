@@ -13,10 +13,17 @@ BIG, SMALL, SPARE = 1, 2, 3
 class _Manager:
     """The part of the group manager the flow needs."""
 
-    def __init__(self, inactive=(), preferred=None, costs=None):
+    def __init__(self, inactive=(), preferred=None, costs=None, categories=None, router_model=None):
         self._inactive = set(inactive)
         self._preferred = preferred or {}
         self._costs = costs or {}
+        self._categories = categories
+        self._router_model = router_model
+        self.asked_for_routing_settings = 0
+
+    def routing_settings(self, group):
+        self.asked_for_routing_settings += 1
+        return {"categories": self._categories or [], "router_model": self._router_model}
 
     def member_by_id(self, group, member_id):
         if member_id in self._inactive:
@@ -299,3 +306,241 @@ def test_an_edge_without_codes_answers_to_every_failure():
 
 def test_no_flow_answers_to_nothing():
     assert flow_routing.handles_status(None, 503) is False
+
+
+# --- routing by what the request is about -------------------------------------
+
+CATEGORIES = [{"name": "code", "description": "Programming"}, {"name": "legal", "description": "Contracts"}]
+CONTENT = {"id": "c", "type": "router", "router": "content"}
+SEMANTIC = {"id": "c", "type": "router", "router": "semantic"}
+BY_CATEGORY = [
+    _route("is-code", "big", source="c", category="code"),
+    _route("is-legal", "small", source="c", category="legal"),
+    _route("anything-else", "spare", source="c"),
+]
+
+
+def _category_flow(router, edges, extra_nodes=(), extra_edges=(), entry_to=None):
+    nodes = [{"id": "in", "type": "entry"}, router,
+             {"id": "big", "type": "member", "member_id": BIG},
+             {"id": "small", "type": "member", "member_id": SMALL},
+             {"id": "spare", "type": "member", "member_id": SPARE}, *extra_nodes]
+    return validate_flow_config(
+        {"nodes": nodes,
+         "edges": [{"id": "e0", "from": "in", "to": entry_to or router["id"], "kind": "route"}, *edges, *extra_edges]},
+        {BIG, SMALL, SPARE}, category_names={"code", "legal"}, has_router_model=True,
+    )
+
+
+def _sorting():
+    return _Manager(categories=CATEGORIES, router_model="router-model")
+
+
+class _Models:
+    """Stands in for the gateway's own proxy when routing asks a model for help."""
+
+    def __init__(self, answer=None, vectors=None, error=None):
+        self.answer, self.vectors, self.error = answer, vectors or {}, error
+        self.calls = []
+
+    async def proxy_request(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.error:
+            raise self.error
+        if kwargs["endpoint"] == "/api/embed":
+            vector = self.vectors.get(kwargs["data"]["input"])
+            return {"embeddings": [vector]} if vector else {}
+        return {"choices": [{"message": {"role": "assistant", "content": self.answer}}]}
+
+
+@pytest.fixture
+def models(monkeypatch):
+    def install(**kwargs):
+        import app.proxy as proxy_module
+        from app import content_routing
+
+        content_routing._category_vectors.clear()
+        fake = _Models(**kwargs)
+        monkeypatch.setattr(proxy_module, "ollama_proxy", fake)
+        return fake
+
+    return install
+
+
+@pytest.mark.asyncio
+async def test_content_router_sends_a_request_where_its_category_points(models):
+    classifier = models(answer="legal")
+
+    picked = await _pick(_category_flow(CONTENT, BY_CATEGORY), _request("is this clause enforceable"), _sorting())
+
+    assert picked == "small"
+    (call,) = classifier.calls
+    assert call["endpoint"] == "/v1/chat/completions" and call["data"]["model"] == "router-model"
+    assert call["data"]["messages"][-1] == {"role": "user", "content": "is this clause enforceable"}
+
+
+@pytest.mark.asyncio
+async def test_a_content_router_can_name_its_own_classifier(models):
+    classifier = models(answer="code")
+    flow = _category_flow({**CONTENT, "router_model": "tiny-classifier"}, BY_CATEGORY)
+
+    assert await _pick(flow, _request("fix this bug"), _sorting()) == "big"
+    assert classifier.calls[0]["data"]["model"] == "tiny-classifier"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fake", [
+    {"answer": "no idea"},
+    {"answer": "poetry"},
+    {"error": RuntimeError("classifier is down")},
+], ids=["no-category", "unknown-category", "classifier-down"])
+async def test_a_request_that_cannot_be_classified_takes_the_edge_without_a_category(models, fake):
+    models(**fake)
+
+    assert await _pick(_category_flow(CONTENT, BY_CATEGORY), _request("hello"), _sorting()) == "spare"
+
+
+@pytest.mark.asyncio
+async def test_without_such_an_edge_an_unclassified_request_takes_the_first_one(models):
+    models(answer="no idea")
+
+    assert await _pick(_category_flow(CONTENT, BY_CATEGORY[:2]), _request("hello"), _sorting()) == "big"
+
+
+@pytest.mark.asyncio
+async def test_a_category_without_an_edge_of_its_own_takes_the_edge_without_a_category(models):
+    models(answer="legal")
+    flow = _category_flow(CONTENT, [BY_CATEGORY[0], BY_CATEGORY[2]])
+
+    assert await _pick(flow, _request("review my contract"), _sorting()) == "spare"
+
+
+@pytest.mark.asyncio
+async def test_when_the_categorys_member_is_unusable_the_request_goes_on_to_the_others(models):
+    models(answer="legal")
+    manager = _Manager(inactive={SMALL}, categories=CATEGORIES, router_model="router-model")
+
+    assert await _pick(_category_flow(CONTENT, BY_CATEGORY), _request("review my contract"), manager) == "spare"
+
+
+@pytest.mark.asyncio
+async def test_the_classifier_is_only_asked_when_its_router_is_reached(models):
+    classifier = models(answer="code")
+    flow = _category_flow(
+        CONTENT, BY_CATEGORY, entry_to="r", extra_nodes=[RULE],
+        extra_edges=[_route("long", "c", conditions=[{"field": "input_chars", "op": ">", "value": 20}]),
+                     _route("otherwise", "small", **{"else": True})],
+    )
+    manager = _sorting()
+
+    assert await _pick(flow, _request("short"), manager) == "small"
+    assert classifier.calls == [] and manager.asked_for_routing_settings == 0
+
+    assert await _pick(flow, _request("a" * 50), manager) == "big"
+    assert len(classifier.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_router_in_front_decides_once_although_the_walk_waits_for_the_classifier(models):
+    models(answer="code")
+    flow = _category_flow(
+        CONTENT, BY_CATEGORY, entry_to="rr",
+        extra_nodes=[{"id": "rr", "type": "router", "router": "round_robin"}],
+        extra_edges=[_route("first", "c", source="rr"), _route("second", "small", source="rr")],
+    )
+    flow_routing._round_robin.clear()
+
+    picks = [await _pick(flow, _request("fix this bug"), _sorting()) for _ in range(4)]
+
+    assert picks == ["big", "small", "big", "small"]
+
+
+@pytest.mark.asyncio
+async def test_the_category_is_kept_for_the_rest_of_the_request(models):
+    classifier = models(answer="code")
+    flow = _category_flow(CONTENT, BY_CATEGORY, extra_edges=[_status("again", "big", "c", codes=["5xx"])])
+    request = _request("fix this bug")
+    manager = _sorting()
+
+    assert await _pick(flow, request, manager) == "big"
+    step = await flow_routing.next_step("fast", flow, request, 503, None, manager)
+
+    assert step == flow_routing.FlowStep(handled=True, model="spare")  # big is spent; code has no other edge
+    assert request["_flow_state"]["labels"] == {"c": "code"}
+    assert len(classifier.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_router_first_reached_after_a_failure_is_classified_then(models):
+    classifier = models(answer="legal")
+    flow = _category_flow(CONTENT, BY_CATEGORY, entry_to="spare",
+                          extra_edges=[_status("sort-it", "spare", "c", codes=["5xx"])])
+    request = _request("review my contract")
+    manager = _sorting()
+
+    assert await _pick(flow, request, manager) == "spare"
+    assert classifier.calls == []
+    step = await flow_routing.next_step("fast", flow, request, 503, None, manager)
+
+    assert step.model == "small" and len(classifier.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_semantic_router_takes_the_nearest_category(models):
+    from app.config import get_settings
+
+    embedder = models(vectors={
+        "is this clause enforceable": [0.1, 0.9],
+        "code: Programming": [1.0, 0.0],
+        "legal: Contracts": [0.0, 1.0],
+    })
+
+    picked = await _pick(_category_flow(SEMANTIC, BY_CATEGORY), _request("is this clause enforceable"), _sorting())
+
+    assert picked == "small"
+    assert {call["endpoint"] for call in embedder.calls} == {"/api/embed"}
+    assert {call["data"]["model"] for call in embedder.calls} == {get_settings().routing_embed_model}
+
+
+@pytest.mark.asyncio
+async def test_semantic_router_below_its_threshold_takes_the_edge_without_a_category(models):
+    vectors = {"something vague": [0.7, 0.6], "code: Programming": [1.0, 0.0], "legal: Contracts": [0.0, 1.0]}
+    models(vectors=vectors)
+    strict = _category_flow({**SEMANTIC, "semantic_threshold": 0.95, "router_model": "my-embedder"}, BY_CATEGORY)
+    assert await _pick(strict, _request("something vague"), _sorting()) == "spare"
+
+    embedder = models(vectors=vectors)
+    lenient = _category_flow({**SEMANTIC, "semantic_threshold": 0.5, "router_model": "my-embedder"}, BY_CATEGORY)
+    assert await _pick(lenient, _request("something vague"), _sorting()) == "big"
+    assert {call["data"]["model"] for call in embedder.calls} == {"my-embedder"}
+
+
+@pytest.mark.asyncio
+async def test_what_the_classifier_said_is_part_of_the_trace(models):
+    from app import routing_trace
+
+    models(answer="legal")
+    routing_trace.start()
+    await _pick(_category_flow(CONTENT, BY_CATEGORY), _request("review my contract"), _sorting())
+    by_content = routing_trace.steps()
+
+    models(vectors={"hm": [0.6, 0.8], "code: Programming": [1.0, 0.0], "legal: Contracts": [0.0, 1.0]})
+    routing_trace.start()
+    await _pick(_category_flow(SEMANTIC, BY_CATEGORY), _request("hm"), _sorting())
+    by_meaning = routing_trace.steps()
+
+    models(answer="no idea")
+    routing_trace.start()
+    await _pick(_category_flow(CONTENT, BY_CATEGORY), _request("hello"), _sorting())
+    unclassified = routing_trace.steps()
+
+    assert by_content == [
+        {"type": "classify", "router": "c", "kind": "content", "model": "router-model", "label": "legal"},
+        {"type": "pick", "path": ["in", "c", "small"], "model": "small"},
+    ]
+    assert by_meaning[0] == {"type": "classify", "router": "c", "kind": "semantic",
+                             "model": by_meaning[0]["model"], "label": "legal", "score": 0.8}
+    assert unclassified[0] == {"type": "classify", "router": "c", "kind": "content",
+                               "model": "router-model", "label": None}
+    assert unclassified[1]["model"] == "spare"
+

@@ -9,7 +9,9 @@ A flow decides which member of a group serves a request:
 - ``route`` edges lead from the entry through routers to a member. They must
   form a DAG. A router picks one of its outgoing edges by its kind: ``rule``
   (conditions on the request), ``score`` (best member by a live metric),
-  ``weighted`` / ``canary`` (random split) or ``round_robin``.
+  ``weighted`` / ``canary`` (random split), ``round_robin``, or by what the
+  request is about — ``content`` (a classifier model names one of the group's
+  categories) and ``semantic`` (embeddings find the nearest one).
 - ``status`` edges leave a member and say where to go when it fails with a
   given status. An edge back to the same member retries it, with an
   ``action`` (how often, how long to wait, how long to cool it down after).
@@ -18,7 +20,7 @@ A flow decides which member of a group serves a request:
 Pure module: no DB, Redis or HTTP. The graph is evaluated by ``app.flow_executor``.
 """
 
-from typing import Any, Dict, List, Literal, Optional, Set, Union
+from typing import Any, Dict, Iterable, List, Literal, Optional, Set, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -48,6 +50,9 @@ class FlowConditionModel(BaseModel):
 
 class FlowEdgeWhen(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    # content / semantic router: the category this edge is for. One edge of
+    # such a router may leave it out: that is the edge for everything else.
+    category: Optional[str] = None
     weight: Optional[int] = None  # weighted / canary share
     # status edge: which statuses it answers to (empty = any failure) ...
     codes: Optional[List[Union[int, Literal["4xx", "5xx"]]]] = None
@@ -68,9 +73,17 @@ class FlowNodeModel(BaseModel):
     model_config = ConfigDict(extra="allow")  # an editor may keep x/y positions here
     id: str
     type: Literal["entry", "router", "member"]
-    router: Optional[Literal["rule", "score", "weighted", "canary", "round_robin"]] = None
+    router: Optional[Literal[
+        "rule", "score", "weighted", "canary", "round_robin", "content", "semantic",
+    ]] = None
     member_id: Optional[int] = None
     score_metric: Optional[Literal["latency", "load", "error_rate", "cost"]] = None
+    # content router: the classifier model; semantic router: the embedding
+    # model. Left out, the group's router model (content) or the gateway's
+    # default embedding model (semantic) is used.
+    router_model: Optional[str] = None
+    # semantic router: the least similarity that still counts as a match.
+    semantic_threshold: Optional[float] = None
 
 
 class FlowEdgeModel(BaseModel):
@@ -109,12 +122,21 @@ def _has_route_cycle(model: FlowConfigModel) -> bool:
     return reached != len(indegree)
 
 
-def validate_flow_config(cfg: Dict[str, Any], member_ids: Set[int]) -> FlowConfigModel:
+def validate_flow_config(
+    cfg: Dict[str, Any],
+    member_ids: Set[int],
+    category_names: Iterable[str] = (),
+    has_router_model: bool = False,
+) -> FlowConfigModel:
     """Check a flow before it is saved.
 
     Args:
         cfg: the flow as the client sent it.
         member_ids: ids of the group's members; member nodes must name one.
+        category_names: names of the group's content categories; a content or
+            semantic router needs them, and its edges must use them.
+        has_router_model: whether the group names a classifier model, which a
+            content router falls back to when it names none itself.
 
     Raises:
         FlowValidationError: with every problem found, not just the first.
@@ -125,6 +147,7 @@ def validate_flow_config(cfg: Dict[str, Any], member_ids: Set[int]) -> FlowConfi
         raise FlowValidationError([str(exc)])
 
     errors: List[str] = []
+    categories = set(category_names or ())
     by_id = {n.id: n for n in model.nodes}
     if len(by_id) != len(model.nodes):
         errors.append("node ids must be unique")
@@ -152,6 +175,10 @@ def validate_flow_config(cfg: Dict[str, Any], member_ids: Set[int]) -> FlowConfi
             errors.append(f"status edge '{edge.id}' must leave a member node")
         if edge.action is not None and edge.from_ != edge.to:
             errors.append(f"action on edge '{edge.id}' is only allowed on self-loops")
+        if edge.when and edge.when.category is not None and not (
+            edge.kind == "route" and source.type == "router" and source.router in ("content", "semantic")
+        ):
+            errors.append(f"edge '{edge.id}': category is only for edges leaving a content or semantic router")
 
     for node in model.nodes:
         if node.type != "router":
@@ -181,6 +208,27 @@ def validate_flow_config(cfg: Dict[str, Any], member_ids: Set[int]) -> FlowConfi
                             f"rule edge '{edge.id}': op '{condition.op}' invalid for field '{condition.field}'")
                     if condition.op == "in" and not isinstance(condition.value, list):
                         errors.append(f"rule edge '{edge.id}': 'in' requires a list value")
+
+        elif node.router in ("content", "semantic"):
+            if not categories:
+                errors.append(f"{node.router} router '{node.id}' requires the group to define content categories")
+            if node.router == "content" and not node.router_model and not has_router_model:
+                errors.append(
+                    f"content router '{node.id}' needs a classifier model: set router_model on the node or the group")
+            if node.semantic_threshold is not None and not -1.0 <= node.semantic_threshold <= 1.0:
+                errors.append(f"semantic router '{node.id}': semantic_threshold must be between -1 and 1")
+            if not outgoing:
+                errors.append(f"{node.router} router '{node.id}' needs at least one outgoing edge")
+            defaults = 0
+            for edge in outgoing:
+                category = edge.when.category if edge.when else None
+                if category is None:
+                    defaults += 1
+                elif categories and category not in categories:
+                    errors.append(f"route edge '{edge.id}' uses unknown category '{category}'")
+            if defaults > 1:
+                errors.append(
+                    f"{node.router} router '{node.id}' has more than one default edge (an edge without a category)")
 
         elif node.router == "score":
             if node.score_metric is None:

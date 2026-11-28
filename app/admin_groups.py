@@ -25,6 +25,7 @@ from app.models import (
 from app.auth import verify_admin
 from app import routing_trace
 from app.auto_model import validate_auto_rules
+from app.content_routing import category_names, validate_categories
 from app.config import model_group_manager
 from app.repositories.routing_trace_repository import RoutingTraceRepository
 from app.flow_schema import (
@@ -285,10 +286,26 @@ async def update_model_group(
         # strategy; USING the flow strategy needs one that leads to a member.
         flow_sent = "flow_config" in request.model_fields_set
         flow_after = request.flow_config if flow_sent else getattr(current_group, "flow_config", None)
-        if flow_sent and request.flow_config is not None:
+        # What the flow's content / semantic routers work with. The flow is
+        # checked against the categories and classifier the group will have
+        # AFTER this update, whichever of the three the update changes: a
+        # category an edge uses cannot be removed from under it.
+        categories_sent = "content_categories" in request.model_fields_set
+        categories_after, category_errors = validate_categories(
+            request.content_categories if categories_sent else getattr(current_group, "content_categories", None))
+        if categories_sent and category_errors:
+            raise HTTPException(status_code=422, detail={"content_categories": category_errors})
+        router_model_sent = "router_model" in request.model_fields_set
+        router_model_after = request.router_model if router_model_sent else getattr(current_group, "router_model", None)
+        router_model_after = (router_model_after.strip() or None) if isinstance(router_model_after, str) else None
+        if isinstance(flow_after, dict) and (flow_sent or categories_sent or router_model_sent):
             member_ids = {m.id for m in await repo.get_members_by_group_name(name)}
             try:
-                validate_flow_config(request.flow_config, member_ids)
+                validate_flow_config(
+                    flow_after, member_ids,
+                    category_names=category_names(categories_after),
+                    has_router_model=router_model_after is not None,
+                )
             except FlowValidationError as exc:
                 raise HTTPException(status_code=422, detail={"flow_config": exc.errors})
         auto_rules_sent = "auto_rules" in request.model_fields_set
@@ -341,6 +358,10 @@ async def update_model_group(
         for limit in ("auto_max_input_tokens", "auto_daily_request_cap"):
             if limit in request.model_fields_set:
                 setattr(current_group, limit, getattr(request, limit))
+        if categories_sent:
+            current_group.content_categories = categories_after or None
+        if router_model_sent:
+            current_group.router_model = router_model_after
 
         # Apply any remaining updates
         if update_data:
@@ -762,6 +783,8 @@ async def _build_group_detail_response(
         auto_rules=_list_or_none(getattr(group, "auto_rules", None)),
         auto_max_input_tokens=_int_or_none(getattr(group, "auto_max_input_tokens", None)),
         auto_daily_request_cap=_int_or_none(getattr(group, "auto_daily_request_cap", None)),
+        content_categories=_list_or_none(getattr(group, "content_categories", None)),
+        router_model=_str_or_none(getattr(group, "router_model", None)),
         created_at=created_at.isoformat() if created_at else None,
         updated_at=updated_at.isoformat() if updated_at else None,
         members=await _members_to_response(session, members),
@@ -778,6 +801,10 @@ def _list_or_none(value: Any) -> Optional[List[Any]]:
 
 def _int_or_none(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _str_or_none(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and value else None
 
 
 def _number_or_none(value: Any) -> Optional[float]:

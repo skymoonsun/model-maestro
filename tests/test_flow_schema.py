@@ -152,9 +152,8 @@ def test_unknown_fields_on_an_edge_are_rejected():
 
 @pytest.mark.parametrize("node", [
     {"id": "x", "type": "mcp"},
-    {"id": "x", "type": "router", "router": "content"},
-    {"id": "x", "type": "router", "router": "semantic"},
-], ids=["mcp-node", "content-router", "semantic-router"])
+    {"id": "x", "type": "router", "router": "telepathy"},
+], ids=["mcp-node", "unknown-router"])
 def test_node_kinds_this_gateway_does_not_have_are_rejected(node):
     flow = _flow()
     flow["nodes"].append(node)
@@ -258,3 +257,76 @@ def test_deleting_an_unrelated_member_leaves_the_flow_alone():
     flow = _flow()
 
     assert scrub_member_from_flow(flow, member_id=3) == flow
+
+
+
+# --- content and semantic routers ---------------------------------------------
+
+CATEGORIES = {"code", "legal"}
+
+
+def _category_flow(router="content", **router_fields):
+    node = {"id": "r", "type": "router", "router": router}
+    node.update(router_fields)
+    return {
+        "nodes": [{"id": "in", "type": "entry"}, node,
+                  {"id": "a", "type": "member", "member_id": 1},
+                  {"id": "b", "type": "member", "member_id": 2},
+                  {"id": "c", "type": "member", "member_id": 3}],
+        "edges": [{"id": "e0", "from": "in", "to": "r", "kind": "route"},
+                  {"id": "e1", "from": "r", "to": "a", "kind": "route", "when": {"category": "code"}},
+                  {"id": "e2", "from": "r", "to": "b", "kind": "route", "when": {"category": "legal"}},
+                  {"id": "e3", "from": "r", "to": "c", "kind": "route"}],
+    }
+
+
+def _category_errors(flow, categories=CATEGORIES, has_router_model=True):
+    with pytest.raises(FlowValidationError) as exc:
+        validate_flow_config(flow, MEMBERS, category_names=categories, has_router_model=has_router_model)
+    return " | ".join(exc.value.errors)
+
+
+@pytest.mark.parametrize("router", ["content", "semantic"])
+def test_category_router_sends_each_category_down_its_own_edge(router):
+    model = validate_flow_config(_category_flow(router), MEMBERS, category_names=CATEGORIES, has_router_model=True)
+
+    assert [e.when.category if e.when else None for e in model.edges] == [None, "code", "legal", None]
+
+
+@pytest.mark.parametrize("router", ["content", "semantic"])
+def test_category_router_needs_the_group_to_define_categories(router):
+    assert "categories" in _category_errors(_category_flow(router), categories=set())
+
+
+def test_edge_for_a_category_the_group_does_not_have_is_rejected():
+    flow = _with_edge(_category_flow(), "e1", when={"category": "poetry"})
+
+    assert "unknown category 'poetry'" in _category_errors(flow)
+
+
+def test_category_router_has_at_most_one_edge_for_everything_else():
+    flow = _with_edge(_category_flow(), "e2", when=None)
+
+    assert "more than one default edge" in _category_errors(flow)
+
+
+def test_content_router_needs_a_classifier_model_from_the_node_or_the_group():
+    assert "classifier model" in _category_errors(_category_flow(), has_router_model=False)
+
+    validate_flow_config(_category_flow(router_model="tiny-llm"), MEMBERS,
+                         category_names=CATEGORIES, has_router_model=False)
+
+
+def test_semantic_router_needs_no_classifier_and_takes_a_threshold():
+    validate_flow_config(_category_flow("semantic", semantic_threshold=0.6), MEMBERS,
+                         category_names=CATEGORIES, has_router_model=False)
+
+    assert "semantic_threshold" in _category_errors(_category_flow("semantic", semantic_threshold=1.5))
+
+
+def test_category_on_an_edge_of_another_kind_of_router_is_rejected():
+    flow = _with_edge(_flow(), "e2", when={"else": True, "category": "code"})
+
+    with pytest.raises(FlowValidationError) as exc:
+        validate_flow_config(flow, MEMBERS, category_names=CATEGORIES, has_router_model=True)
+    assert "category" in " | ".join(exc.value.errors)
