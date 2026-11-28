@@ -69,6 +69,7 @@ def saved_fields(
     """The cost columns of a response-cache hit: it cost nothing, and saved what the original answer cost."""
     fields = dict(NO_COST)
     fields["cost_usd"] = Decimal(0)
+    fields["billing_mode"] = "cache"  # not "unpriced": nothing was asked of a model
     if not isinstance(saved, Mapping):
         return fields
     node = node_for_base_url(nodes, saved.get("served_base_url"))

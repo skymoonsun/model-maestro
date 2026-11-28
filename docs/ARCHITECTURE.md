@@ -300,7 +300,30 @@ user_activity_logs
 ├── total_tokens
 ├── source (Cursor, Claude, OpenClaw, Grafana, etc.)
 ├── url_path
+├── model_group (the group the request was addressed to)
+├── node_id (FK nodes, the node that served it)
+├── cached_tokens, cost_usd, price_input_per_1m, price_output_per_1m, billing_mode
+├── cache_status, cost_saved_usd (response cache)
+├── trace_id (exported trace, when tracing is on)
 └── created_at
+
+model_prices
+├── id (PK)
+├── provider_key + model_key (unique)
+├── input_per_1m, output_per_1m, cache_read_per_1m, cache_write_per_1m (USD)
+├── billing_mode (usage | flat | local)
+└── source (manual | catalog host)
+
+model_price_bindings
+├── node_id (FK) + model_name (unique)
+└── price_id (FK model_prices)
+
+search_providers
+├── name (unique), kind (ollama | searxng | brave), base_url
+├── api_key_encrypted
+├── priority, is_active
+├── daily_cap, monthly_cap, usage_day(+count), usage_month(+count)
+└── health_status, last_error, last_used_at
 
 audit_logs
 ├── id (PK)

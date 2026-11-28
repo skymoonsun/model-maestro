@@ -167,7 +167,7 @@ async def test_a_cache_hit_costs_nothing_and_records_what_it_saved(session):
     ])
 
     hit, miss = await _rows(session)
-    assert (hit.cache_status, float(hit.cost_usd), hit.node_id) == ("hit", 0.0, None)
+    assert (hit.cache_status, float(hit.cost_usd), hit.node_id, hit.billing_mode) == ("hit", 0.0, None, "cache")
     assert float(hit.cost_saved_usd) == pytest.approx(0.0075)
     assert (miss.cache_status, miss.cost_saved_usd) == (None, None)
 

@@ -162,7 +162,7 @@ class UserActivityLog(Base):
     cost_usd = Column(Numeric(16, 8), nullable=True)
     price_input_per_1m = Column(Numeric(14, 6), nullable=True)
     price_output_per_1m = Column(Numeric(14, 6), nullable=True)
-    billing_mode = Column(String(16), nullable=True)  # usage | flat | local
+    billing_mode = Column(String(16), nullable=True)  # usage | flat | local | cache (a response-cache hit)
     # Response cache (app/response_cache.py): "hit" when the answer came from
     # the cache, with what asking a model again would have cost.
     cache_status = Column(String(16), nullable=True, index=True)

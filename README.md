@@ -115,6 +115,11 @@ For a more detailed setup guide, see [`docs/SETUP.md`](docs/SETUP.md).
 - **Flow Routing** — A model group can be routed by a flow: a small graph in which routers send a request to a member by rule (input size, tools, vision, streaming, caller), by score (latency, load, error rate or cost), by weighted or canary split, in turn, or by what the request is about (a classifier model or embeddings sort it into categories you define) — and status edges say where a request goes when a member fails with a given status, including retrying it with a delay and cooling it down.
 - **Auto Strategy** — The simple alternative to a flow: a short ordered list of rules (`is_vision`, `input_tokens_gte`) picks the member, with an optional ceiling on a request's input size and a per-user daily request cap for the group.
 - **Routing Traces and Simulation** — Every request routed by a flow or auto group leaves a trace of the path it took and every retry or hand-over on the way; a simulate endpoint shows where a request would go without sending it.
+- **Cost Tracking** — Every request is priced from the node that served it: prices per provider and model (entered by hand or read from a public catalog on demand), per-node overrides, cached input at its own rate. Reports by model, group, node, user and day show what the traffic cost and which models still have no price.
+- **Live View** — The requests in flight and a server-sent feed of every request starting, changing model on failover and ending, for a live dashboard. Events carry who, which model and how it ended — never content.
+- **Response Cache** — An opt-in exact cache: a repeated deterministic request is answered from Redis, verbatim (tool calls and streams included), per user or shared per group, with the saving visible in the cost reports.
+- **Web Search Pool** — Several search providers (Ollama web search, SearXNG, Brave) behind the Brave-compatible endpoint: priority order, daily and monthly quotas, cooldown after failures, result caching.
+- **Tracing (OpenTelemetry)** — Optional OTLP export of every model request as a trace with one span per upstream attempt. Metadata only unless you switch content capture on.
 - **Node Health Management** — Automatic health checks, model discovery and availability tracking for Ollama, vLLM, Antigravity, Bedrock **and Cursor** nodes.
 - **Per-Node Warmup Toggle** — Enable or disable model warmup per node via admin UI.
 - **Drag-and-Drop Node Priority** — Reorder node cards in the admin panel to update fallback priority visually.
@@ -776,6 +781,89 @@ curl "http://localhost:8000/admin/model-groups/auto/routing-traces?limit=50" \
 - **Auto rules** are tried in order; the first that matches the request and names an active member wins, otherwise the group uses its priority order. Input size is an estimate (about four characters per token).
 - **Limits:** input over `auto_max_input_tokens` is refused with `413`; a user past `auto_daily_request_cap` gets `429`. An oversized request does not use up the daily allowance. Without Redis the daily cap is not enforced.
 - **Traces** are kept for `ROUTING_TRACE_RETENTION_DAYS` (default 14) and exist for `flow` and `auto` groups. A trace lists the first pick with its path, each `classify`, `retry`, `cooldown`, `goto`, `default` and `give_up`, the final status and the last member tried.
+
+**Costs**
+
+```bash
+# Read the public price catalog (models.dev by default) into the price table
+curl -X POST http://localhost:8000/admin/costs/prices/sync -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# Or set a price yourself (USD per 1M tokens). provider_key "" = wherever the model is served.
+curl -X POST http://localhost:8000/admin/costs/prices \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"provider_key": "openai", "model_key": "gpt-4o", "input_per_1m": 2.5, "output_per_1m": 10, "cache_read_per_1m": 1.25}'
+
+# Charge one model on one node at a given price, whatever its provider says
+curl -X PUT http://localhost:8000/admin/costs/bindings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"node_id": 3, "model_name": "llama3:70b", "price_id": 12}'
+
+# Reports: summary, by-model, by-group, by-node, by-user, daily, cache, unpriced
+curl "http://localhost:8000/admin/costs/by-model?days=7&group=coding" -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# After adding a price: give a cost to the logged requests that had none
+curl -X POST http://localhost:8000/admin/costs/reprice \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"days": 30}'
+```
+
+- **How a request is priced:** a binding for that node and model → the price of the node's own provider → a price entered for any provider. Another provider's price is never borrowed. A node's provider comes from its service, else from the host it talks to.
+- **Not billed per token:** requests on `ollama` / `vllm` nodes are `local` (cost 0) unless you enter a price for them; `antigravity` / `cursor` are `flat`. A model with tokens but no price is **unpriced** (cost `null`, not 0) and listed by `/admin/costs/unpriced`.
+- **Cached input** reported by the provider (`prompt_tokens_details.cached_tokens` and the like) is charged at `cache_read_per_1m` when the price has one.
+- The price applied is stored with each request, so changing a price later does not rewrite history; `reprice` only fills in requests that have no cost. Requests logged before the node was recorded cannot be priced.
+- The catalog is only contacted when you call `sync`, or on a schedule if you set `PRICE_CATALOG_SYNC_HOURS`. Prices you entered are never overwritten by it.
+- Report filters: `days` (default 30) or `start` / `end` dates, `user`, `node_id` (`0` = no node), `model`, `group`. Days are UTC. Request Logs show the group, node, cost and cached tokens of each request.
+
+**Live view**
+
+```bash
+curl http://localhost:8000/admin/live/inflight -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -N http://localhost:8000/admin/live/stream -H "Authorization: Bearer $ADMIN_TOKEN"   # server-sent events
+```
+
+The stream opens with a `snapshot` event (requests in flight) and then sends one event per `start`, `update` (a group resolved to a member, a failover moved the request) and `end` (`status_code`, `duration_ms`, `total_tokens`; `499` = the client went away mid-stream). Needs Redis; without it the endpoints answer with nothing in flight.
+
+**Response cache**
+
+```bash
+# 1. Master switch and lifetime (system settings)
+curl -X PUT http://localhost:8000/admin/config \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"cache": {"enabled": true, "ttl_sec": 3600}}'
+
+# 2. Per group: on, and whether users share answers ("global") or not ("isolated", the default)
+curl -X PUT http://localhost:8000/admin/model-groups/coding \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"cache_enabled": true, "cache_scope": "isolated"}'
+
+curl http://localhost:8000/admin/cache -H "Authorization: Bearer $ADMIN_TOKEN"            # settings and entry count
+curl -X DELETE http://localhost:8000/admin/cache -H "Authorization: Bearer $ADMIN_TOKEN"  # empty it
+```
+
+- Applies to `/v1/chat/completions` and `/api/chat`. Off unless **both** switches are on; requests that name a model directly need `cache.ungrouped_enabled`.
+- Only deterministic requests are cached (`temperature: 0`) unless `cache.allow_nonzero_temperature` is set.
+- The key covers the final request (admin system prompts included), the name the client asked for, the endpoint and whether the answer is streamed. A hit is replayed **verbatim** — the stored JSON, or the stored stream chunk for chunk — so tool calls and finish reasons are exactly as the model gave them. Plain and streamed answers are cached separately.
+- A client can send `X-Maestro-Cache: no-cache` (fetch a fresh answer and store it) or `no-store` (stay out of the cache). A hit answers with `X-Maestro-Cache: HIT` and `X-Maestro-Cache-Age`.
+- A hit is logged with no tokens, `cache_status: "hit"` and what the original answer cost as `cost_saved_usd`; `/admin/costs/cache` adds it up. Entries expire after `cache.ttl_sec`; purge after changing something the key cannot see (a model's behaviour, a group's members).
+
+**Web search pool**
+
+```bash
+curl -X POST http://localhost:8000/admin/search/providers \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "searx", "kind": "searxng", "base_url": "https://searx.example.org", "priority": 10, "daily_cap": 500}'
+
+curl -X POST http://localhost:8000/admin/search/test \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"query": "latest python release"}'
+```
+
+- Kinds: `ollama` (hosted web search, needs a key), `searxng` (your instance; it must allow `format=json`), `brave` (needs a key). `base_url` is optional for `ollama` and `brave`.
+- A search goes to the highest `priority` first; providers of the same priority take turns. One that is over its `daily_cap` / `monthly_cap` or cooling down after a failure is skipped, and when a provider fails the next is tried. A failed search is not counted against a quota.
+- Keys are stored encrypted and never returned (`has_key`). Results are cached for `search.cache_ttl_sec`; cooldowns are in the `search.*` system settings.
+- Once the pool has an active provider, `GET /res/v1/web/search` uses it; with an empty pool the single address in the system settings is used as before.
+
+**Tracing**
+
+Set `OTLP_ENDPOINT` to an OTLP/HTTP collector (Phoenix, Jaeger, an OpenTelemetry Collector, …) and every model request is exported as one trace: a root span for the request and one child span per upstream attempt, so a failover shows as the attempts it was made of. A client's `traceparent` header is continued. Request Logs carry the `trace_id`, and a link when `TRACE_URL_TEMPLATE` is set. Prompts and answers are **not** exported unless `TRACING_CAPTURE_CONTENT=true`.
 
 **System Prompts**
 
