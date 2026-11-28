@@ -37,6 +37,13 @@ class User(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
     is_active = Column(Boolean, default=True, nullable=False)
+    # "admin" may use /admin/*; everyone else is "user". The API key above
+    # opens the model endpoints for either.
+    role = Column(String(20), nullable=False, default="user", server_default="user")
+    # Sign-in password (app/passwords.py); NULL = the account has none.
+    hashed_password = Column(Text, nullable=True)
+    # Raised to end every sign-in session issued so far (app/sessions.py).
+    session_version = Column(Integer, nullable=False, default=0, server_default="0")
     
     # Relationships
     user_models = relationship("UserModel", back_populates="user", cascade="all, delete-orphan")

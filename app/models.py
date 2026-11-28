@@ -187,6 +187,18 @@ class UserResponse(BaseModel):
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     is_active: bool = True
+    role: str = "user"  # "admin" may use /admin/*
+    has_password: bool = False  # can sign in with a password
+
+
+class UserUpdateRequest(BaseModel):
+    """Change an account: its role and/or whether it is active."""
+    role: Optional[Literal["user", "admin"]] = None
+    is_active: Optional[bool] = None
+
+
+class SetPasswordRequest(BaseModel):
+    password: str = Field(min_length=8, max_length=256)
 
 
 class UserWithModelsResponse(BaseModel):
@@ -196,6 +208,8 @@ class UserWithModelsResponse(BaseModel):
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     is_active: bool = True
+    role: str = "user"
+    has_password: bool = False
     has_all_models: bool = False
     models: List[str] = []
 

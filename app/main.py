@@ -41,6 +41,8 @@ from app.models import (
 )
 from app.admin import router as admin_router
 from app.admin_auth import router as admin_auth_router
+from app.auth_public import router as auth_public_router
+from app.me import router as me_router
 from app.admin_config import router as admin_config_router
 from app.admin_dashboard import router as admin_dashboard_router
 from app.admin_models import router as admin_models_router
@@ -300,6 +302,8 @@ app.add_middleware(ErrorOnlyLogMiddleware)
 
 # Include admin routers (auth first - login has no auth)
 app.include_router(admin_auth_router)
+app.include_router(auth_public_router)
+app.include_router(me_router)
 app.include_router(admin_router)
 app.include_router(admin_config_router)
 app.include_router(admin_dashboard_router)
@@ -417,6 +421,13 @@ async def startup_event():
             settings.google_redirect_uri,
         )
         logger.info("Google OAuth manager initialized")
+
+    # The first admin account, when there is none yet (ADMIN_USERNAME / ADMIN_PASSWORD).
+    try:
+        from app.services.account_service import seed_admin_user
+        await seed_admin_user()
+    except Exception as e:
+        logger.warning(f"Admin account check skipped (is the database migrated?): {e}")
 
     # Start background tasks
     from app.background_tasks import start_background_tasks

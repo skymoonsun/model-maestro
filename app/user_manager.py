@@ -171,7 +171,9 @@ class UserManager:
                 "token": user.token,
                 "created_at": user.created_at.isoformat() if user.created_at else None,
                 "updated_at": user.updated_at.isoformat() if user.updated_at else None,
-                "is_active": user.is_active
+                "is_active": user.is_active,
+                "role": user.role or "user",
+                "has_password": bool(user.hashed_password),
             }
     
     async def get_user_any(self, username: str) -> Optional[dict]:
@@ -188,7 +190,9 @@ class UserManager:
                 "token": user.token,
                 "created_at": user.created_at.isoformat() if user.created_at else None,
                 "updated_at": user.updated_at.isoformat() if user.updated_at else None,
-                "is_active": user.is_active
+                "is_active": user.is_active,
+                "role": user.role or "user",
+                "has_password": bool(user.hashed_password),
             }
     
     async def list_users(self, include_inactive: bool = False) -> List[dict]:
@@ -203,7 +207,9 @@ class UserManager:
                     "token": user.token,
                     "created_at": user.created_at.isoformat() if user.created_at else None,
                     "updated_at": user.updated_at.isoformat() if user.updated_at else None,
-                    "is_active": user.is_active
+                    "is_active": user.is_active,
+                    "role": user.role or "user",
+                    "has_password": bool(user.hashed_password),
                 }
                 for user in users
             ]

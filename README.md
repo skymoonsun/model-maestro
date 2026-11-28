@@ -243,9 +243,11 @@ REDIS_URL=redis://redis:6379/0
 # Admin Token (for /admin/* endpoints)
 ADMIN_TOKEN=change-this-for-production
 
-# Admin Panel Login
+# The first admin account (created at startup when there is no admin yet).
+# There is no default password: set one of at least 8 characters.
 ADMIN_USERNAME=admin
-ADMIN_PASSWORD=admin
+ADMIN_PASSWORD=
+# SESSION_TTL_HOURS=12
 
 # Swagger / ReDoc Basic Auth
 DOCS_USERNAME=admin
@@ -387,7 +389,7 @@ The Next.js dashboard (`http://localhost:3000`) provides a visual interface for 
 | **Settings** | System-wide configuration, tunnel setup |
 | **Audit Logs** | Filterable history of all admin actions |
 
-**Default login:** username `admin`, password from `ADMIN_PASSWORD` in `.env`.
+**Signing in:** with the admin account created at first start from `ADMIN_USERNAME` / `ADMIN_PASSWORD`, or with `ADMIN_TOKEN`. There is no default password — see [Accounts and sign-in](#accounts-and-sign-in).
 
 ---
 
@@ -403,11 +405,46 @@ Every LLM request requires:
 Authorization: Bearer <jwt-token>
 ```
 
-Admin endpoints require:
+Admin endpoints require the static admin token **or** the session of a signed-in admin:
 
 ```
-Authorization: Bearer <admin-token>
+Authorization: Bearer <ADMIN_TOKEN | session token>
 ```
+
+#### Accounts and sign-in
+
+A user has two separate credentials. The **API key** is permanent and opens the model endpoints. A **sign-in session** is short-lived (`SESSION_TTL_HOURS`, default 12), opens `/admin/*` for admins and `/me` for everyone, and is rejected by the model endpoints. Neither works in place of the other.
+
+```bash
+# Sign in: username + password, or (user accounts only) an API key
+curl -X POST http://localhost:8000/auth/login -H "Content-Type: application/json" \
+  -d '{"username": "admin", "password": "..."}'
+# -> {"token": "<session token>", "username": "admin", "role": "admin", "expires_in": 43200}
+
+curl http://localhost:8000/auth/session -H "Authorization: Bearer $SESSION"   # who am I
+curl -X POST http://localhost:8000/auth/logout -H "Authorization: Bearer $SESSION"   # ends every session of the account
+
+# Admin: give a user a password, make a user an admin
+curl -X PUT http://localhost:8000/admin/users/alice/password -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" -d '{"password": "at least 8 characters"}'
+curl -X PATCH http://localhost:8000/admin/users/alice -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" -d '{"role": "admin"}'
+
+# A signed-in user's own pages
+curl http://localhost:8000/me -H "Authorization: Bearer $SESSION"              # account, API key, limits
+curl "http://localhost:8000/me/usage?days=30" -H "Authorization: Bearer $SESSION"
+curl http://localhost:8000/me/models -H "Authorization: Bearer $SESSION"
+curl -X POST http://localhost:8000/me/token/refresh -H "Authorization: Bearer $SESSION"   # new API key
+curl -X POST http://localhost:8000/me/password -H "Authorization: Bearer $SESSION" \
+  -H "Content-Type: application/json" -d '{"current_password": "...", "new_password": "..."}'
+```
+
+- **Roles:** `user` and `admin`. An admin is a user whose role is `admin`; there are no finer permissions.
+- **First admin:** at startup, when no active admin exists, an account is created from `ADMIN_USERNAME` / `ADMIN_PASSWORD`. Without a usable password (empty, shorter than 8, or a well-known default) none is created and the panel is entered with `ADMIN_TOKEN`. The stored password is never overwritten from the environment afterwards.
+- **Forgot the admin password?** Set a new one with `ADMIN_TOKEN`: `PUT /admin/users/<name>/password`.
+- **Sessions end** when the account's password, role or active flag changes, and on logout. Five failed sign-ins for a name from one address are refused for 15 minutes. A wrong password and an unknown user get the same answer.
+- **API-key sign-in** is for user accounts (so a user created by an admin can reach `/me` and set a password). An admin account must sign in with its password: a leaked key must not open the admin API.
+- **Upgrading:** `POST /admin/auth/login` used to compare with the environment and return `ADMIN_TOKEN` itself, and `ADMIN_PASSWORD` defaulted to `admin`. It now signs an admin account in and returns a session token; set `ADMIN_PASSWORD` (or use `ADMIN_TOKEN`) after upgrading.
 
 ### LLM Endpoints
 

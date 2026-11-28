@@ -18,8 +18,14 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     database_url: str
     admin_token: str
+    # The first admin account, created at startup when there is no admin yet.
+    # No default password: without one no account is created and the panel is
+    # entered with ADMIN_TOKEN. Changing it later does not change the stored
+    # password.
     admin_username: str = "admin"
-    admin_password: str = "admin"
+    admin_password: str = ""
+    # How long a sign-in lasts.
+    session_ttl_hours: float = 12.0
     redis_url: str = "redis://localhost:6379/0"
     docs_username: str = "admin"
     docs_password: str = "changeme"

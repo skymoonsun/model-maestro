@@ -1,15 +1,17 @@
 """Admin secrets are compared in constant time.
 
-Bug: the admin token (``verify_admin``) and the admin login credentials were
-compared with ``!=`` / ``==``, which returns as soon as the first differing
-character is found and so leaks how much of a guess was correct through
-response timing.
+Bug: the admin token (``verify_admin``) was compared with ``!=``, which
+returns as soon as the first differing character is found and so leaks how
+much of a guess was correct through response timing.
+
+(The admin login used to be compared with the environment the same way; it
+now signs an account in — see tests/test_accounts_auth.py.)
 """
 
 import pytest
 from fastapi import HTTPException
 
-from app import admin_auth, auth
+from app import auth
 from app.config import get_settings
 
 
@@ -49,34 +51,3 @@ async def test_verify_admin_uses_the_constant_time_comparison(monkeypatch):
 
     assert exc.value.status_code == 403
     assert seen == [(token, token), ("wrong-token", token)]
-
-
-@pytest.mark.asyncio
-async def test_admin_login_uses_the_constant_time_comparison(monkeypatch):
-    seen = _spy(monkeypatch, admin_auth)
-    settings = get_settings()
-
-    ok = await admin_auth.admin_login(
-        admin_auth.LoginRequest(username=settings.admin_username, password=settings.admin_password)
-    )
-    with pytest.raises(HTTPException) as exc:
-        await admin_auth.admin_login(
-            admin_auth.LoginRequest(username=settings.admin_username, password="nope")
-        )
-
-    assert ok.token == settings.admin_token
-    assert exc.value.status_code == 401
-    assert (settings.admin_password, settings.admin_password) in seen
-    assert ("nope", settings.admin_password) in seen
-
-
-@pytest.mark.asyncio
-async def test_admin_login_rejects_a_wrong_username_with_the_right_password():
-    settings = get_settings()
-
-    with pytest.raises(HTTPException) as exc:
-        await admin_auth.admin_login(
-            admin_auth.LoginRequest(username="not-admin", password=settings.admin_password)
-        )
-
-    assert exc.value.status_code == 401
