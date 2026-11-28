@@ -987,6 +987,11 @@ class ModelGroupUpdateRequest(BaseModel):
     # The graph of the 'flow' strategy (app/flow_schema.py). Left out =
     # unchanged; an explicit null removes it.
     flow_config: Optional[Dict[str, Any]] = None
+    # The 'auto' strategy (app/auto_model.py). Same rule for all three:
+    # left out = unchanged, explicit null = removed.
+    auto_rules: Optional[List[Dict[str, Any]]] = None
+    auto_max_input_tokens: Optional[int] = Field(default=None, ge=1)
+    auto_daily_request_cap: Optional[int] = Field(default=None, ge=1)
 
 
 class ModelGroupMemberResponse(BaseModel):
@@ -1034,6 +1039,9 @@ class ModelGroupDetailResponse(BaseModel):
     fail_cache_enabled: bool = False
     fail_cache_ttl: int = 600
     flow_config: Optional[Dict[str, Any]] = None
+    auto_rules: Optional[List[Dict[str, Any]]] = None
+    auto_max_input_tokens: Optional[int] = None
+    auto_daily_request_cap: Optional[int] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     members: List[ModelGroupMemberResponse] = []

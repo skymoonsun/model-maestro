@@ -41,7 +41,7 @@ from app.user_manager import user_manager
 from app.auth import get_current_user
 from app.google_proxy import proxy_antigravity_request
 from app.services import attempt_trail
-from app import flow_routing
+from app import auto_model, flow_routing, routing_trace
 from app.node_credentials import CredentialUnavailable, resolve_node_secrets, routing_node_dict
 from app.ollama_openai_bridge import (
     OpenAIStreamToOllama,
@@ -1353,6 +1353,35 @@ class OllamaProxy:
             )
             return True
         return False
+
+    async def _enforce_auto_limits(
+        self, username: Optional[str], model_name: Optional[str], data: Optional[Dict[str, Any]]
+    ) -> None:
+        """Apply the limits of a group on the auto strategy, before a node is chosen.
+
+        Raises:
+            HTTPException: 413 when the request's estimated input is over the
+                group's ceiling, 429 when the user has used up the group's
+                daily number of requests. An oversized request is refused
+                first, so it does not use up the daily allowance.
+        """
+        limits = model_group_manager.get_auto_limits(model_name)
+        if not limits:
+            return
+        ceiling = limits["max_input_tokens"]
+        if ceiling:
+            estimated = auto_model.estimate_input_tokens(data)
+            if estimated > ceiling:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Input is too large for '{model_name}' (~{estimated} tokens, limit {ceiling}).",
+                )
+        cap = limits["daily_request_cap"]
+        if cap and username and not await auto_model.within_daily_cap(username, model_name, cap):
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily request limit reached for '{model_name}' ({cap}/day).",
+            )
 
     async def _flow_next_member(
         self,
@@ -2869,6 +2898,12 @@ class OllamaProxy:
             source: Request source/client identifier
             url_path: Full request URL path
         """
+        # This is where a request ends, streamed ones included (the proxy
+        # wrapper has long returned by the time a stream is done): close the
+        # routing trace with the outcome. Done first so that a failing log
+        # queue cannot keep the trace open.
+        routing_trace.finish(status_code if status_code is not None else 200, duration_ms)
+
         from app.background_tasks import queue_activity_log_async
 
         await queue_activity_log_async(
@@ -3017,17 +3052,32 @@ class OllamaProxy:
         conditions and never leave the gateway.
         """
         attempt_trail.start()
+        routing_trace.start()
+        started = time.monotonic()
         _group_fallback_ok_ctx.set(True)  # the inner flow narrows it for direct requests
+
+        def close_trace(status_code: int) -> None:
+            routing_trace.finish(status_code, int((time.monotonic() - started) * 1000))
+
         try:
-            return await self._proxy_request_inner(
+            result = await self._proxy_request_inner(
                 method=method, endpoint=endpoint, data=data, stream=stream,
                 username=username, client_headers=client_headers,
                 source=source, url_path=url_path, condition_headers=condition_headers,
             )
         except HTTPException as exc:
+            close_trace(exc.status_code)
             if isinstance(exc.detail, str):
                 exc.detail = attempt_trail.with_summary(exc.detail)
             raise
+        except Exception:
+            close_trace(500)
+            raise
+        # A streamed answer has not been produced yet: its trace is closed
+        # when the stream is logged (_log_user_activity), with the real outcome.
+        if not isinstance(result, StreamingResponse):
+            close_trace(200)
+        return result
 
     async def _proxy_request_inner(
         self,
@@ -3098,6 +3148,10 @@ class OllamaProxy:
             if isinstance(data, dict):
                 data = {**data, flow_routing.AUTH_KEY: {"username": username}}
             data = await self._resolve_model_groups(data)
+            # The groups are loaded now (resolution loads them): apply the
+            # limits of an auto group before any node is chosen.
+            if method.upper() == "POST" and isinstance(original_model, str):
+                await self._enforce_auto_limits(username, original_model, data)
 
             if original_model:
                 # A "group request" is one *addressed to a group name*. A model

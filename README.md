@@ -113,6 +113,8 @@ For a more detailed setup guide, see [`docs/SETUP.md`](docs/SETUP.md).
 - **Public Tunnel** — One-click Cloudflare (quick or named tunnel) and ngrok integration to expose your local API publicly without manual setup.
 - **Model Groups** — Group models into logical units with fallback chains. Requests dynamically resolve to the best member based on capability tags (vision, tools) and strategy.
 - **Flow Routing** — A model group can be routed by a flow: a small graph in which routers send a request to a member by rule (input size, tools, vision, streaming, caller), by score (latency, load, error rate or cost), by weighted or canary split, or in turn — and status edges say where a request goes when a member fails with a given status, including retrying it with a delay and cooling it down.
+- **Auto Strategy** — The simple alternative to a flow: a short ordered list of rules (`is_vision`, `input_tokens_gte`) picks the member, with an optional ceiling on a request's input size and a per-user daily request cap for the group.
+- **Routing Traces and Simulation** — Every request routed by a flow or auto group leaves a trace of the path it took and every retry or hand-over on the way; a simulate endpoint shows where a request would go without sending it.
 - **Node Health Management** — Automatic health checks, model discovery and availability tracking for Ollama, vLLM, Antigravity, Bedrock **and Cursor** nodes.
 - **Per-Node Warmup Toggle** — Enable or disable model warmup per node via admin UI.
 - **Drag-and-Drop Node Priority** — Reorder node cards in the admin panel to update fallback priority visually.
@@ -704,6 +706,38 @@ curl -X PUT http://localhost:8000/admin/model-groups/fast \
 - **Status edges** leave a member: `when.codes` lists the statuses they answer to (`"4xx"` / `"5xx"` or numbers; none = any failure) and `when.node_scope` can limit them to failures on given nodes. An edge back to the same member retries it; its `action` sets how often, the pause, and a cooldown afterwards. A node that cannot be reached counts as 503.
 - After a failure the flow decides who is next. When it has nowhere left to go — no matching edge, and `default_target` already used — the request fails; the group's other members are **not** tried.
 - A flow is validated when saved (`422` with every problem). An unfinished flow may be stored while the group uses another strategy; switching to `flow` needs one in which a member can be reached from the entry.
+
+**Auto strategy, traces and simulation**
+
+```bash
+# A group that picks its member by rules, with two limits
+curl -X PUT http://localhost:8000/admin/model-groups/auto \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "strategy": "auto",
+    "auto_rules": [
+      {"condition": "is_vision", "target_model": "vision-model"},
+      {"condition": "input_tokens_gte", "value": 8000, "target_model": "big-context-model"}
+    ],
+    "auto_max_input_tokens": 120000,
+    "auto_daily_request_cap": 200
+  }'
+
+# Where would this request go? (nothing is sent, nothing is stored)
+curl -X POST http://localhost:8000/admin/model-groups/auto/simulate \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "hello", "username": "alice"}'
+
+# What did recent requests do? Newest first; continue with ?before_id=<last id>
+curl "http://localhost:8000/admin/model-groups/auto/routing-traces?limit=50" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+- **Auto rules** are tried in order; the first that matches the request and names an active member wins, otherwise the group uses its priority order. Input size is an estimate (about four characters per token).
+- **Limits:** input over `auto_max_input_tokens` is refused with `413`; a user past `auto_daily_request_cap` gets `429`. An oversized request does not use up the daily allowance. Without Redis the daily cap is not enforced.
+- **Traces** are kept for `ROUTING_TRACE_RETENTION_DAYS` (default 14) and exist for `flow` and `auto` groups. A trace lists the first pick with its path, each `retry`, `cooldown`, `goto`, `default` and `give_up`, the final status and the last member tried.
 
 **System Prompts**
 

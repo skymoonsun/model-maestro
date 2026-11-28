@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     # Falls back to JWT_SECRET_KEY when unset.
     credential_encryption_key: Optional[str] = None
 
+    # How long routing traces of flow groups are kept.
+    routing_trace_retention_days: int = 14
+
     class Config:
         env_file = ".env"
         case_sensitive = False
@@ -961,6 +964,25 @@ class ModelGroupManager:
         entry = self._groups.get(group_name) if group_name else None
         return getattr(entry["group"], "strategy", None) if entry else None
 
+    def get_auto_limits(self, group_name: Optional[str]) -> Optional[Dict[str, Optional[int]]]:
+        """The limits of a group on the auto strategy, or None for anything else.
+
+        Reads what is loaded; it does not load. A request reaches this after
+        its group was resolved, which loads the groups.
+        """
+        entry = self._groups.get(group_name) if group_name else None
+        if not entry or getattr(entry["group"], "strategy", None) != "auto":
+            return None
+        group = entry["group"]
+
+        def positive(value: Any) -> Optional[int]:
+            return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+        return {
+            "max_input_tokens": positive(getattr(group, "auto_max_input_tokens", None)),
+            "daily_request_cap": positive(getattr(group, "auto_daily_request_cap", None)),
+        }
+
     def get_flow(self, group_name: Optional[str]) -> Optional[Any]:
         """The validated flow of a group that uses the flow strategy, else None."""
         entry = self._groups.get(group_name) if group_name else None
@@ -1174,6 +1196,37 @@ class ModelGroupManager:
                 flow_member = self._select_by_strategy(members, "priority", model_name)
             if flow_member is not None:
                 return await self._resolve_selected(flow_member, request_data, _seen)
+            return model_name, None, None
+
+        # A group on the auto strategy asks its rules first. When none decides,
+        # the group is resolved by priority; the trace says which it was.
+        strategy = group.strategy
+        if strategy == "auto":
+            from app import auto_model, routing_trace
+
+            rules = getattr(group, "auto_rules", None)
+            decided = auto_model.evaluate_auto_rules(
+                rules if isinstance(rules, list) else None,
+                [m.model_display_name for m in members], request_data,
+            )
+            auth = (request_data or {}).get("_auth")
+            routing_trace.begin(model_name, "auto", auth.get("username") if isinstance(auth, dict) else None, {
+                "input_tokens": auto_model.estimate_input_tokens(request_data),
+                "has_vision": auto_model.has_vision(request_data),
+                "username": auth.get("username") if isinstance(auth, dict) else None,
+            })
+            auto_member = None
+            if decided is not None:
+                auto_member = next((m for m in members if m.model_display_name == decided[1]), None)
+            if auto_member is None:
+                decided = None
+                auto_member = self._select_by_strategy(members, "priority", model_name)
+            if auto_member is not None:
+                routing_trace.add(
+                    "pick", rule=rules[decided[0]] if decided is not None else None,
+                    model=auto_member.model_display_name,
+                )
+                return await self._resolve_selected(auto_member, request_data, _seen)
             return model_name, None, None
 
         # Detect if vision capability is needed

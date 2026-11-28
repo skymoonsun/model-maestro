@@ -289,6 +289,31 @@ class AuditLog(Base):
 # LOAD BALANCING - OLLAMA NODES
 # =============================================================================
 
+class RoutingTrace(Base):
+    """How one request to a flow group was routed (app/routing_trace.py).
+
+    ``path`` lists the decisions in order; ``context`` is what the flow's
+    rules saw. Rows are pruned after ``ROUTING_TRACE_RETENTION_DAYS``.
+    """
+    __tablename__ = "routing_traces"
+
+    id = Column(Integer, primary_key=True, index=True)
+    group_name = Column(String(255), nullable=False, index=True)
+    strategy = Column(String(50), nullable=False)
+    username = Column(String(255), nullable=True)
+    status_code = Column(Integer, nullable=True)
+    outcome = Column(String(20), nullable=False)  # 'ok' | 'error'
+    selected_model = Column(String(255), nullable=True)  # the last member tried
+    attempts = Column(Integer, nullable=False, default=0, server_default='0')
+    duration_ms = Column(Integer, nullable=True)
+    context = Column(JSONB, nullable=True)
+    path = Column(JSONB, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+    def __repr__(self):
+        return f"<RoutingTrace(group='{self.group_name}', outcome='{self.outcome}', model='{self.selected_model}')>"
+
+
 class Credential(Base):
     """A reusable, encrypted provider credential that nodes can point at.
 
@@ -462,6 +487,10 @@ class ModelGroup(Base):
     # The graph used by the 'flow' strategy (app/flow_schema.py). May hold an
     # unfinished flow while the group still uses another strategy.
     flow_config = Column(JSONB, nullable=True)
+    # The 'auto' strategy (app/auto_model.py): ordered rules, and two limits.
+    auto_rules = Column(JSONB, nullable=True)
+    auto_max_input_tokens = Column(Integer, nullable=True)  # ceiling on one request's estimated input
+    auto_daily_request_cap = Column(Integer, nullable=True)  # requests per user per day
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 

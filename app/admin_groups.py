@@ -3,7 +3,8 @@ Admin endpoints for model group management.
 Requires admin token for authentication.
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from typing import Any, Dict, List, Optional
 from collections import defaultdict
 
@@ -22,7 +23,10 @@ from app.models import (
     GroupReorderRequest,
 )
 from app.auth import verify_admin
+from app import routing_trace
+from app.auto_model import validate_auto_rules
 from app.config import model_group_manager
+from app.repositories.routing_trace_repository import RoutingTraceRepository
 from app.flow_schema import (
     FlowValidationError,
     has_reachable_member,
@@ -287,6 +291,12 @@ async def update_model_group(
                 validate_flow_config(request.flow_config, member_ids)
             except FlowValidationError as exc:
                 raise HTTPException(status_code=422, detail={"flow_config": exc.errors})
+        auto_rules_sent = "auto_rules" in request.model_fields_set
+        auto_rules: Optional[List[Dict[str, Any]]] = None
+        if auto_rules_sent and request.auto_rules is not None:
+            auto_rules, rule_errors = validate_auto_rules(request.auto_rules)
+            if rule_errors:
+                raise HTTPException(status_code=422, detail={"auto_rules": rule_errors})
         strategy_after = request.strategy if request.strategy is not None else current_group.strategy
         if strategy_after == "flow" and (flow_sent or request.strategy is not None):
             if not isinstance(flow_after, dict) or not has_reachable_member(flow_after):
@@ -326,6 +336,11 @@ async def update_model_group(
             update_data["fail_cache_ttl"] = request.fail_cache_ttl
         if flow_sent:
             current_group.flow_config = request.flow_config
+        if auto_rules_sent:
+            current_group.auto_rules = auto_rules or None
+        for limit in ("auto_max_input_tokens", "auto_daily_request_cap"):
+            if limit in request.model_fields_set:
+                setattr(current_group, limit, getattr(request, limit))
 
         # Apply any remaining updates
         if update_data:
@@ -626,6 +641,101 @@ async def remove_group_member(
 
 
 # ============================================================================
+# Seeing what routing does
+# ============================================================================
+
+class RoutingTraceResponse(BaseModel):
+    """How one request to the group was routed."""
+    id: int
+    group_name: str
+    strategy: str
+    username: Optional[str] = None
+    status_code: Optional[int] = None
+    outcome: str
+    selected_model: Optional[str] = None
+    attempts: int = 0
+    duration_ms: Optional[int] = None
+    context: Optional[Dict[str, Any]] = None
+    path: List[Dict[str, Any]] = []
+    created_at: Optional[str] = None
+
+
+class SimulateRequest(BaseModel):
+    """A request to route without sending it: a prompt or chat messages, and what a rule may look at."""
+    prompt: Optional[str] = None
+    messages: Optional[List[Dict[str, Any]]] = None
+    username: Optional[str] = None
+    stream: bool = False
+    tools: Optional[List[Dict[str, Any]]] = None
+
+
+class SimulateResponse(BaseModel):
+    """Where the request would go."""
+    resolved_model: str
+    preferred_node_ids: List[int] = []
+    steps: List[Dict[str, Any]] = []  # the flow's decisions; empty for a group without a flow
+    context: Optional[Dict[str, Any]] = None  # what the flow's rules saw
+
+
+@router.get("/{name}/routing-traces", response_model=List[RoutingTraceResponse])
+async def list_routing_traces(
+    name: str,
+    limit: int = Query(50, ge=1, le=200),
+    before_id: Optional[int] = Query(None, description="Continue after the last id of the previous page"),
+    admin: str = Depends(verify_admin),
+):
+    """Recent requests the group routed through its flow, newest first."""
+    async with async_session_maker() as session:
+        if not await ModelGroupRepository(session).get_group_by_name(name):
+            raise HTTPException(status_code=404, detail=f"Model group '{name}' not found")
+        rows = await RoutingTraceRepository(session).list_for_group(name, limit=min(limit, 200), before_id=before_id)
+        return [
+            RoutingTraceResponse(
+                id=row.id, group_name=row.group_name, strategy=row.strategy, username=row.username,
+                status_code=row.status_code, outcome=row.outcome, selected_model=row.selected_model,
+                attempts=row.attempts or 0, duration_ms=row.duration_ms, context=row.context,
+                path=row.path or [], created_at=row.created_at.isoformat() if row.created_at else None,
+            )
+            for row in rows
+        ]
+
+
+@router.post("/{name}/simulate", response_model=SimulateResponse)
+async def simulate_model_group(
+    name: str,
+    request: SimulateRequest,
+    admin: str = Depends(verify_admin),
+):
+    """Route a request through the group without sending it anywhere.
+
+    Shows which member the group would pick and, for a flow, the path it
+    took. Nothing is sent to a node and no trace is stored.
+    """
+    await model_group_manager.ensure_loaded()
+    if not model_group_manager.is_group(name):
+        raise HTTPException(status_code=404, detail=f"Model group '{name}' not found or inactive")
+
+    messages = request.messages
+    if messages is None:
+        messages = [{"role": "user", "content": request.prompt or ""}]
+    body: Dict[str, Any] = {
+        "model": name, "messages": messages, "stream": request.stream,
+        "_auth": {"username": request.username},
+    }
+    if request.tools:
+        body["tools"] = request.tools
+
+    routing_trace.start()  # a trace of this simulation only; it is never finished, so never stored
+    resolved, preferred, _ = await model_group_manager.resolve_model_with_metadata(name, body)
+    return SimulateResponse(
+        resolved_model=resolved,
+        preferred_node_ids=list(preferred or []),
+        steps=routing_trace.steps(),
+        context=routing_trace.context(),
+    )
+
+
+# ============================================================================
 # Helper Functions
 # ============================================================================
 
@@ -649,6 +759,9 @@ async def _build_group_detail_response(
         fail_cache_enabled=bool(getattr(group, "fail_cache_enabled", False)),
         fail_cache_ttl=getattr(group, "fail_cache_ttl", None) or 600,
         flow_config=_dict_or_none(getattr(group, "flow_config", None)),
+        auto_rules=_list_or_none(getattr(group, "auto_rules", None)),
+        auto_max_input_tokens=_int_or_none(getattr(group, "auto_max_input_tokens", None)),
+        auto_daily_request_cap=_int_or_none(getattr(group, "auto_daily_request_cap", None)),
         created_at=created_at.isoformat() if created_at else None,
         updated_at=updated_at.isoformat() if updated_at else None,
         members=await _members_to_response(session, members),
@@ -657,6 +770,14 @@ async def _build_group_detail_response(
 
 def _dict_or_none(value: Any) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
+
+
+def _list_or_none(value: Any) -> Optional[List[Any]]:
+    return value if isinstance(value, list) and value else None
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _number_or_none(value: Any) -> Optional[float]:

@@ -12,6 +12,7 @@ from app.models_db import (
     ModelGroup,
     ModelGroupMember,
     OllamaNode,
+    RoutingTrace,
     model_group_member_nodes,
 )
 from tests._sqlite_session import open_sqlite_session, session_maker_for
@@ -23,7 +24,7 @@ def session(monkeypatch):
 
     adapter = open_sqlite_session([
         Credential.__table__, OllamaNode.__table__, ModelGroup.__table__,
-        ModelGroupMember.__table__, model_group_member_nodes,
+        ModelGroupMember.__table__, model_group_member_nodes, RoutingTrace.__table__,
     ])
     maker = session_maker_for(adapter)
     monkeypatch.setattr(admin_groups, "async_session_maker", maker)
@@ -224,3 +225,75 @@ async def test_a_group_without_a_usable_flow_has_none(session):
     assert model_group_manager.get_strategy("fast") == "flow"
     assert model_group_manager.get_flow("fast") is None
     assert model_group_manager.get_flow("missing") is None
+
+
+# --- seeing what a flow does --------------------------------------------------
+
+def _trace(group="fast", model="big", status=200):
+    return {"group_name": group, "strategy": "flow", "username": "alice", "status_code": status,
+            "outcome": "ok" if status < 400 else "error", "selected_model": model, "attempts": 1,
+            "duration_ms": 12, "context": {"input_chars": 5}, "path": [{"type": "pick", "model": model}]}
+
+
+@pytest.mark.asyncio
+async def test_traces_of_a_group_are_listed_newest_first(session):
+    from app.repositories.routing_trace_repository import RoutingTraceRepository
+
+    await _group()
+    repo = RoutingTraceRepository(session)
+    for model in ("big", "small", "spare"):
+        await repo.insert(_trace(model=model))
+    await repo.insert(_trace(group="other"))
+
+    first = await admin_groups.list_routing_traces("fast", limit=2, before_id=None, admin="root")
+    rest = await admin_groups.list_routing_traces("fast", limit=2, before_id=first[-1].id, admin="root")
+
+    assert [t.selected_model for t in first] == ["spare", "small"]
+    assert [t.selected_model for t in rest] == ["big"]
+    assert first[0].path == [{"type": "pick", "model": "spare"}] and first[0].created_at is not None
+
+
+@pytest.mark.asyncio
+async def test_traces_of_an_unknown_group_are_404(session):
+    with pytest.raises(HTTPException) as exc:
+        await admin_groups.list_routing_traces("missing", limit=10, before_id=None, admin="root")
+
+    assert exc.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_simulation_shows_where_a_request_would_go_without_sending_or_recording_it(session, monkeypatch):
+    from app import routing_trace
+
+    stored = []
+
+    async def persist(row):
+        stored.append(row)
+
+    monkeypatch.setattr(routing_trace, "_persist", persist)
+    big, small = await _group()
+    await _update("fast", strategy="flow", flow_config=_flow(big, small))
+
+    long_one = await admin_groups.simulate_model_group(
+        "fast", admin_groups.SimulateRequest(prompt="a" * 5000, username="alice"), admin="root")
+    short_one = await admin_groups.simulate_model_group(
+        "fast", admin_groups.SimulateRequest(messages=[{"role": "user", "content": "hi"}]), admin="root")
+
+    assert (long_one.resolved_model, short_one.resolved_model) == ("big", "small")
+    assert long_one.steps == [{"type": "pick", "path": ["in", "r", "big"], "model": "big"}]
+    assert long_one.context["input_chars"] == 5000 and long_one.context["username"] == "alice"
+    assert stored == []
+
+
+@pytest.mark.asyncio
+async def test_simulation_works_for_a_group_without_a_flow_and_fails_for_no_group(session):
+    await _group()
+
+    plain = await admin_groups.simulate_model_group(
+        "fast", admin_groups.SimulateRequest(prompt="hi"), admin="root")
+
+    assert plain.resolved_model in ("big", "small") and plain.steps == []
+    with pytest.raises(HTTPException) as exc:
+        await admin_groups.simulate_model_group("missing", admin_groups.SimulateRequest(prompt="hi"), admin="root")
+    assert exc.value.status_code == 404
+

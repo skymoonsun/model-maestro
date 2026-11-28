@@ -34,6 +34,7 @@ from app.flow_executor import (
     set_cooldown,
     walk_routes,
 )
+from app import routing_trace
 from app.flow_schema import FlowConfigModel, FlowEdgeModel, FlowNodeModel
 from app.routing_context import RoutingContext, build_routing_context
 
@@ -198,24 +199,33 @@ async def pick_initial(
     unless an outer group already recorded its own.
     """
     request_data = request_data if isinstance(request_data, dict) else {}
+    # Only the outermost group owns the failover state and the trace.
+    owns_request = STATE_KEY not in request_data
     try:
         ctx = await _context(flow, request_data, group)
+        if owns_request:
+            routing_trace.begin(group, "flow", ctx.username, ctx.snapshot())
         skip, _, _ = await _unusable(group, flow, manager)
         found = walk_routes(flow, _chooser(group, flow, ctx, manager), skip_member_node_ids=skip)
     except Exception as exc:  # noqa: BLE001 — a flow must never fail a request by itself
         logger.warning(f"[Flow] group '{group}': the flow could not be evaluated: {exc}")
+        if owns_request:
+            routing_trace.add("degrade", reason=f"the flow could not be evaluated: {exc}")
         return None
     if found is None:
         logger.warning(f"[Flow] group '{group}': no usable member can be reached")
+        if owns_request:
+            routing_trace.add("degrade", reason="no usable member can be reached")
         return None
 
     node, path = found
     member = manager.member_by_id(group, node.member_id)
-    if STATE_KEY not in request_data:
+    if owns_request:
         request_data[STATE_KEY] = {
             "group": group, "member_node_id": node.id, "self_attempts": {},
             "visited": [node.id], "hops": len(path), "default_used": False,
         }
+        routing_trace.add("pick", path=path, model=member.model_display_name)
     logger.info(f"[Flow] group '{group}': {' -> '.join(path)} ({member.model_display_name})")
     return member
 
@@ -249,6 +259,8 @@ async def next_step(
         for decision in decisions:
             if isinstance(decision, MarkCooldown):
                 await set_cooldown(group, decision.member_id, decision.node_id, decision.seconds)
+                routing_trace.add("cooldown", member_id=decision.member_id, node_id=decision.node_id,
+                                  seconds=decision.seconds)
                 continue
             if isinstance(decision, RetrySelf):
                 state["self_attempts"][decision.edge_id] = decision.attempt
@@ -256,9 +268,14 @@ async def next_step(
                 current = next((n for n in flow.nodes if n.id == state["member_node_id"]), None)
                 member = manager.member_by_id(group, current.member_id) if current is not None else None
                 if member is None:
+                    routing_trace.add("give_up", status=status)
                     return FlowStep(handled=True)
+                routing_trace.add("retry", status=status, edge=decision.edge_id,
+                                  model=member.model_display_name, attempt=decision.attempt,
+                                  delay_sec=decision.delay_sec)
                 return FlowStep(handled=True, model=member.model_display_name, delay_sec=decision.delay_sec)
             if isinstance(decision, GiveUp):
+                routing_trace.add("give_up", status=status)
                 return FlowStep(handled=True)
 
             # GoTo a node, or the default target: a member is taken as it is,
@@ -272,6 +289,7 @@ async def next_step(
                 continue
             if ctx is None:
                 ctx = await _context(flow, request_data, group)
+            took_default = isinstance(decision, UseDefault)
             found = walk_routes(
                 flow, _chooser(group, flow, ctx, manager), start=target,
                 skip_member_node_ids=visited | skip,
@@ -279,20 +297,28 @@ async def next_step(
             if found is None:
                 if isinstance(decision, GoTo) and flow.default_target and not state.get("default_used"):
                     state["default_used"] = True
+                    took_default = True
                     found = walk_routes(
                         flow, _chooser(group, flow, ctx, manager), start=flow.default_target,
                         skip_member_node_ids=visited | skip,
                     )
                 if found is None:
+                    routing_trace.add("give_up", status=status)
                     return FlowStep(handled=True)
             node, path = found
             member = manager.member_by_id(group, node.member_id)
             state["member_node_id"] = node.id
             state["visited"] = list(state.get("visited") or []) + [node.id]
             state["hops"] = int(state.get("hops") or 0) + len(path)
+            if isinstance(decision, GoTo) and not took_default:
+                routing_trace.add("goto", status=status, edge=decision.matched_edge_id, tier=decision.tier,
+                                  codes=decision.matched_codes, path=path, model=member.model_display_name)
+            else:
+                routing_trace.add("default", status=status, path=path, model=member.model_display_name)
             return FlowStep(handled=True, model=member.model_display_name)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[Flow] group '{group}': failover could not be evaluated: {exc}")
+    routing_trace.add("give_up", status=status)
     return FlowStep(handled=True)
 
 

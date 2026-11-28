@@ -83,6 +83,8 @@ pytest + httpx AsyncClient kullan.
 
 - **`flow` bir grup stratejisidir: üyeyi bir graf seçer** (`model_groups.flow_config`). Üç katman: `app/flow_schema.py` (kaydederken doğrulama, saf), `app/flow_executor.py` (yürüyüş ve hata sonrası karar, saf; yalnız cooldown yardımcıları Redis'e gider), `app/flow_routing.py` (çalışan gateway'e bağlayan yapıştırıcı: isteğin sinyalleri, node metrikleri, cooldown'lar, yönlendirici türüne göre kenar seçimi). İlk seçim `ModelGroupManager.resolve_model_with_metadata`'da yapılır; isteğin akıştaki konumu gövdede `_flow_state` olarak taşınır. Hata sonrası `_flow_next_member` akışa sorar ve **akışın cevabı kesindir**: `GiveUp` ise grubun öncelik sırasına DÜŞÜLMEZ. Akış hiçbir kullanılabilir üyeye varamıyorsa (ilk seçimde) istek düşürülmez, öncelik sırasına dönülür ve `_flow_state` yazılmaz — o istekte yedeklemeyi de klasik sıra yapar.
 
+- **Yönlendirme izi istek başına bir ContextVar'da toplanır** (`app/routing_trace.py`, deneme iziyle aynı desen): `proxy_request` sarmalayıcısı açar, akış ya da `auto` grubu `begin` ile sahiplenir, her karar `add` ile adım olur, istek bitince `finish` satırı arka planda `routing_traces`'e yazar. Hiçbir akış/auto grubunun dokunmadığı istek iz BIRAKMAZ. **`auto` stratejisi** (`app/auto_model.py`) akışın basit alternatifidir: sıralı kurallar üyeyi seçer, eşleşen yoksa öncelik sırası; iki sınırı (girdi tavanı 413, kullanıcı başına günlük istek 429) `_enforce_auto_limits` grup çözümlemesinden hemen SONRA, node seçilmeden önce uygular.
+
 ### Gotcha'lar & Tuzaklar
 <!-- Bilmeden düşülen hatalar, dikkat edilmesi gerekenler -->
 - "Var mı yok mu" kontrollerinde `select(Model).where(...)` + `scalar_one_or_none()` kullanma — birden fazla satır `MultipleResultsFound` ile 500 üretir. `.limit(1)` ekle (regresyon: `tests/test_user_node_repository.py`).
@@ -139,6 +141,11 @@ pytest + httpx AsyncClient kullan.
 - Akış grubunda yedeklemeye uygun durum kodları = varsayılan küme + status kenarlarının adını andığı kodlar; kodsuz bir kenar her hatayı uygun yapar (`flow_routing.handles_status`). Self-loop'un beklemesi `FLOW_MAX_RETRY_DELAY_SEC` ile sınırlıdır — istek o sırada bekliyor.
 - Node metrikleri yalnız `latency`/`load`/`error_rate` ölçütlü bir `score` yönlendirici varsa, cooldown'lar yalnız `cooldown_sec` tanımlı bir kenar varsa okunur; her akış isteğinde veritabanına/Redis'e gitme.
 
+- **İzin kapandığı iki yer vardır ve ikisi de gerekir**: akışsız isteklerde `proxy_request` sarmalayıcısı (başarı ya da `HTTPException`), akışlı isteklerde `_log_user_activity` — sarmalayıcı `StreamingResponse` döndürdüğünde akış henüz çalışmamıştır. `finish` yalnız ilk çağrıda etkilidir. Kullanıcısız (username yok) akışlı istek `_log_user_activity`'ye uğramadığı için iz yazmaz.
+- **`get_auto_limits` yükleme YAPMAZ, yüklü olanı okur.** `ensure_loaded()` veritabanına erişemezse `_groups`'u boşaltır; grup çözümlemesinden önce çağırmak, `_groups`'u elle kuran testleri (ve veritabanı kesintisinde çalışan gateway'i) bozuyordu. Çözümleme zaten grupları yükler; sınır denetimi onun ardından çalışır.
+- **Günlük sayaçta TTL yok ve bu kasıtlı**: `volatile-*` tahliye politikasında TTL'li bir kota, bellek dolunca sessizce sıfırlanırdı. Dünün anahtarı elle silinir. Redis yoksa günlük sınır uygulanmaz (istek geçer).
+- Hatalı `auto_rules` sessizce atılmaz, 422 ile reddedilir; admin kaydedilmemiş bir kuralı var sanmasın. Simülasyon ucu izi başlatır ama `finish` çağırmaz — bu yüzden hiçbir şey saklanmaz.
+
 ### Çözülen Problemler
 <!-- Bug fix'ler ve çözüm yaklaşımları — gelecekte referans için -->
 - 2026-11: Hata ve güvenlik düzeltmeleri paketi — sabit-zamanlı admin karşılaştırması, deaktivasyonda token cache temizliği, node sır maskeleme + eski audit satırları için migration `e9a1c5d7b3f2`, üye-model isteğinde erişim kontrolü, log/istatistik doğruluğu, gzip akış, OAuth token kalıcılığı, Claude akış hataları.
@@ -157,6 +164,8 @@ pytest + httpx AsyncClient kullan.
 - 2026-11: System prompt koşulları ve sürüm geçmişi (migration `a2c4b6d8e0f9`) — koşul değerlendirici, servis ve proxy bağlantısı, native uçlarda koşul başlıkları, sürüm deposu, geçmiş/tekil sürüm/geri yükleme uçları. Migration var olan her prompt'un içeriğini sürüm 1 olarak kaydeder (ilk düzenleme özgün metni kaybettirmesin). Gerçek Postgres 15'te doğrulandı. Arayüzü yok: koşullar ve geçmiş şimdilik yalnız API'den.
 
 - 2026-11: Akış (flow) tabanlı yönlendirme (migration `b4d6f8a0c2e1`) — şema ve doğrulama, yürütücü, `rule` / `score` / `weighted` / `canary` / `round_robin` yönlendiriciler, status kenarlarıyla yedekleme (yeniden deneme, bekleme, cooldown, varsayılan hedef), grup admin API'si, üyede `cost_per_1m`. Gerçek Postgres 15'te doğrulandı. Henüz yok: içerik ve semantik yönlendirici düğümleri (sınıflandırıcı çağrısı gerektirir), yönlendirme izi ve simülasyon ucu, `auto` stratejisi, grafik editörü (akış şimdilik yalnız API'den JSON olarak girilir).
+
+- 2026-11: Yönlendirme izi, simülasyon ve `auto` stratejisi (migration'lar `c6e8a0b2d4f3`, `d8f0b2c4e6a5`) — `routing_traces` tablosu ve saklama süresi, `GET .../routing-traces`, `POST .../simulate`, `auto_rules` + girdi tavanı + günlük istek sınırı. 48 adımlık migration zinciri gerçek Postgres 15'te sıfırdan doğrulandı.
 
 ### Performans Notları
 <!-- Bottleneck'ler, optimizasyon fırsatları, benchmark'lar -->
