@@ -79,6 +79,8 @@ pytest + httpx AsyncClient kullan.
 
 - **Mapping'i olmayan modelin de context length'i ve capabilities'i vardır.** Senkron sırasında `node_models.context_length` / `capabilities` doldurulur: OpenAI uyumlu node'da `/models` yanıtının alanından (`max_model_len`, `context_length`, `max_input_tokens`, `context_window`), Ollama'da eksik satırlar için `/api/show`'dan (`_backfill_ollama_metadata`). `ModelMappingManager` bunları bellekte tutar; arama sırası en özgülden genele: **mapping > node'un bildirdiği > bilinen model ailesi (`app/model_metadata.py`) > varsayılan**. Aynı model birden çok node'daysa context length'in EN KÜÇÜĞÜ alınır (değer `num_ctx` olarak upstream'e gider; fazla vaat runtime hatasıdır). Elle girilen değer (`PATCH /admin/models/{ad}/metadata`) satırı kilitler (`metadata_locked`); senkron kilitli satıra dokunmaz.
 
+- **System prompt'un iki elemesi vardır: kapsam, sonra koşullar** (`app/services/prompt_conditions.py`, saf ve I/O'suz). `system_prompts.conditions` NULL ise prompt her zaman uygulanır (eski davranış). Koşul tek seviyeli gruplardır (`all`/`any`); kaynaklar `header`, `model`, `mapping`, `group`, `node`, `user`. **İçerik değişikliği sürüm üretir** (`prompt`, `scope_type`, `scope_value`, `description`, `conditions`), `is_active` ve `priority` üretmez; her sürüm `system_prompt_versions`'ta anlık görüntüdür ve en üstteki her zaman canlı haldir. Geri yükleme eski içeriği YENİ sürüm olarak yazar — geçmiş yalnız büyür.
+
 ### Gotcha'lar & Tuzaklar
 <!-- Bilmeden düşülen hatalar, dikkat edilmesi gerekenler -->
 - "Var mı yok mu" kontrollerinde `select(Model).where(...)` + `scalar_one_or_none()` kullanma — birden fazla satır `MultipleResultsFound` ile 500 üretir. `.limit(1)` ekle (regresyon: `tests/test_user_node_repository.py`).
@@ -124,6 +126,11 @@ pytest + httpx AsyncClient kullan.
 - `/api/show` doldurması yalnız Ollama node'larında ve yalnız eksik satırlar için çalışır (eşzamanlılık 8, art arda 5 taşıma hatasında o tur node bırakılır; HTTP durum hatası modelin sorunudur, sayaca yazılmaz). İstekler node'un sırlarıyla (`upstream_auth_headers`) gider.
 - `tests/_sqlite_session.py` ARRAY kolonlarını da taşır (JSON listesi olarak gidip gelir; dizi operatörü yok). `detect_types` açıldığı için sqlite3'ün kendi `date`/`timestamp` dönüştürücüleri metne sabitlendi — kaldırırsan SQLAlchemy metin beklediği yerde nesne alır.
 
+- **`SystemPromptRepository.create/update` artık commit ETMEZ, flush eder**: sürüm anlık görüntüsü aynı transaction'a girsin diye. Çağıran commit etmeli (admin uçları ediyor); `delete` hâlâ commit eder. `(prompt_id, version)` tekildir; çakışma `IntegrityError` → 409.
+- **Koşul gövdesinde `"conditions": null` ile alanın hiç gönderilmemesi FARKLIDIR**: null koşulları siler (ve sürüm üretir), gönderilmemesi dokunmaz. Uç bunu `model_fields_set` ile ayırır; yeni bir "null = sil" alanı eklersen aynı yolu kullan.
+- **Başlık koşulları iki yoldan beslenir**: `/v1` uçlarında upstream'e de giden `client_headers`, native uçlarda (`/api/chat`, `/api/generate`) yalnız koşullar için taşınan `condition_headers` — bunlar ASLA upstream'e gitmez. Çerez ve kimlik başlıkları koşullara hiç verilmez (`_condition_headers`). `claude.py` ve `openclaw.py` başlık geçmez: orada başlık koşulu yalnız `not_exists` olarak tutar.
+- Kaynak yoksa negatif operatörler de (`not_equals`, `not_contains`) FALSE döner; "yok" demek için `not_exists` vardır. Regex istek coroutine'inde senkron çalışır ve istemcinin kontrol ettiği değere uygulanır: aday değer 4096, desen 512 karakterle sınırlıdır — bu sınırları kaldırma.
+
 ### Çözülen Problemler
 <!-- Bug fix'ler ve çözüm yaklaşımları — gelecekte referans için -->
 - 2026-11: Hata ve güvenlik düzeltmeleri paketi — sabit-zamanlı admin karşılaştırması, deaktivasyonda token cache temizliği, node sır maskeleme + eski audit satırları için migration `e9a1c5d7b3f2`, üye-model isteğinde erişim kontrolü, log/istatistik doğruluğu, gzip akış, OAuth token kalıcılığı, Claude akış hataları.
@@ -138,6 +145,8 @@ pytest + httpx AsyncClient kullan.
 - 2026-11: Ollama-native ↔ OpenAI köprüsü — `/api/chat` ve embedding uçları `openai`/`vllm` node'larında çalışıyor (istek ve yanıt çevirisi, akış dahil; deneme başına karar). Gerçek bir sağlayıcıyla denenmedi; testler sahte upstream'e karşı iki failover döngüsünü sürüyor (`tests/test_native_chat_on_openai_nodes.py`).
 
 - 2026-11: Mapping'siz model metadata'sı (migration `f0a2c4b6d8e7`) — `node_models`'te normalize context length/capabilities, keşifte ve Ollama `/api/show` ile doldurma, yöneticide arama sırası, bilinen aile tablosu, elle ayar ucu ve kilit. Tüm migration zinciri (44 adım) gerçek Postgres 15'te sıfırdan doğrulandı. Eksik bırakılanlar: gruplarda `is_context_source`, "sync capabilities" eyleminin mapping'siz satırları da tazelemesi, katalog arayüzü.
+
+- 2026-11: System prompt koşulları ve sürüm geçmişi (migration `a2c4b6d8e0f9`) — koşul değerlendirici, servis ve proxy bağlantısı, native uçlarda koşul başlıkları, sürüm deposu, geçmiş/tekil sürüm/geri yükleme uçları. Migration var olan her prompt'un içeriğini sürüm 1 olarak kaydeder (ilk düzenleme özgün metni kaybettirmesin). Gerçek Postgres 15'te doğrulandı. Arayüzü yok: koşullar ve geçmiş şimdilik yalnız API'den.
 
 ### Performans Notları
 <!-- Bottleneck'ler, optimizasyon fırsatları, benchmark'lar -->

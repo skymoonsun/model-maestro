@@ -544,9 +544,31 @@ async def list_models(username: str = Depends(get_current_user)):
     return all_models_response
 
 
+# Headers that say nothing about the request itself, or carry a credential.
+_HEADERS_HIDDEN_FROM_CONDITIONS = frozenset({
+    'host', 'content-length', 'transfer-encoding', 'connection', 'accept-encoding',
+    'cookie', 'authorization', 'proxy-authorization',
+})
+
+
+def _condition_headers(http_request: Request) -> Dict[str, str]:
+    """The request's headers as system-prompt conditions may see them.
+
+    The native Ollama endpoints forward no client headers to the node; these
+    are handed to the proxy only so that a prompt's header conditions work
+    there too. Credentials are left out: a condition has no business matching
+    on a token.
+    """
+    return {
+        name: value for name, value in http_request.headers.items()
+        if name.lower() not in _HEADERS_HIDDEN_FROM_CONDITIONS
+    }
+
+
 @app.post("/api/generate", tags=["Ollama Native API"])
 async def generate(
     request: OllamaGenerateRequest,
+    http_request: Request,
     username: str = Depends(get_current_user)
 ):
     """
@@ -579,13 +601,15 @@ async def generate(
         stream=request.stream or False,
         username=username,
         source="Ollama Native",
-        url_path="/api/generate"
+        url_path="/api/generate",
+        condition_headers=_condition_headers(http_request),
     )
 
 
 @app.post("/api/chat", tags=["Ollama Native API"])
 async def chat(
     request: OllamaChatRequest,
+    http_request: Request,
     username: str = Depends(get_current_user)
 ):
     """
@@ -618,7 +642,8 @@ async def chat(
         stream=request.stream or False,
         username=username,
         source="Ollama Native",
-        url_path="/api/chat"
+        url_path="/api/chat",
+        condition_headers=_condition_headers(http_request),
     )
 
 

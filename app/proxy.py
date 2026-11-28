@@ -2939,6 +2939,7 @@ class OllamaProxy:
         client_headers: Optional[Dict[str, str]] = None,
         source: Optional[str] = None,
         url_path: Optional[str] = None,
+        condition_headers: Optional[Dict[str, str]] = None,
     ):
         """
         Proxy a request upstream. See ``_proxy_request_inner`` for the routing.
@@ -2946,6 +2947,11 @@ class OllamaProxy:
         This wrapper owns the per-request state that spans every attempt: it
         opens the attempt trail and, when the request finally fails after more
         than one attempt, appends the path that was tried to the error.
+
+        ``client_headers`` are forwarded to the node (filtered). An endpoint
+        that forwards none can still pass the request's headers as
+        ``condition_headers``: they are only evaluated by system-prompt
+        conditions and never leave the gateway.
         """
         attempt_trail.start()
         _group_fallback_ok_ctx.set(True)  # the inner flow narrows it for direct requests
@@ -2953,7 +2959,7 @@ class OllamaProxy:
             return await self._proxy_request_inner(
                 method=method, endpoint=endpoint, data=data, stream=stream,
                 username=username, client_headers=client_headers,
-                source=source, url_path=url_path,
+                source=source, url_path=url_path, condition_headers=condition_headers,
             )
         except HTTPException as exc:
             if isinstance(exc.detail, str):
@@ -2970,6 +2976,7 @@ class OllamaProxy:
         client_headers: Optional[Dict[str, str]] = None,
         source: Optional[str] = None,
         url_path: Optional[str] = None,
+        condition_headers: Optional[Dict[str, str]] = None,
     ):
         """
         Proxy request to Ollama with automatic failover.
@@ -3264,6 +3271,7 @@ class OllamaProxy:
                     node_code=selected_node["code"] if selected_node else None,
                     node_id=selected_node_id,
                     user=username,
+                    client_headers=client_headers or condition_headers,
                 )
             except Exception as e:
                 logger.warning(f"[SystemPrompt] injection skipped due to error: {e}")

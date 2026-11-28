@@ -528,6 +528,11 @@ class SystemPrompt(Base):
     priority = Column(Integer, default=0, nullable=False, server_default='0')  # higher = applied earlier
     is_active = Column(Boolean, default=True, nullable=False, server_default='true')
     description = Column(Text, nullable=True)  # admin note (optional)
+    # A second filter on top of the scope match (app/services/prompt_conditions.py).
+    # NULL = the prompt always applies.
+    conditions = Column(JSONB, nullable=True)
+    # Number of the current content version; its history is in system_prompt_versions.
+    version = Column(Integer, default=1, nullable=False, server_default='1')
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
@@ -536,4 +541,35 @@ class SystemPrompt(Base):
 
     def __repr__(self):
         return f"<SystemPrompt(scope={self.scope_type}:{self.scope_value}, priority={self.priority}, active={self.is_active})>"
+
+
+class SystemPromptVersion(Base):
+    """A snapshot of a system prompt, taken every time its content changes.
+
+    The newest snapshot is always the live state, so the history can be read
+    and any earlier version restored. ``is_active`` and ``priority`` are
+    recorded for reference but changing them alone creates no version.
+    """
+    __tablename__ = "system_prompt_versions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    prompt_id = Column(Integer, ForeignKey("system_prompts.id", ondelete="CASCADE"), nullable=False, index=True)
+    version = Column(Integer, nullable=False)
+    scope_type = Column(String(20), nullable=False)
+    scope_value = Column(String(255), nullable=False)
+    prompt = Column(Text, nullable=False)
+    priority = Column(Integer, nullable=False, default=0, server_default='0')
+    description = Column(Text, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True, server_default='true')
+    conditions = Column(JSONB, nullable=True)
+    change_note = Column(String(255), nullable=True)  # "created", "restored from v3", ...
+    created_by = Column(String(255), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint('prompt_id', 'version', name='uq_system_prompt_versions_prompt_version'),
+    )
+
+    def __repr__(self):
+        return f"<SystemPromptVersion(prompt_id={self.prompt_id}, version={self.version})>"
 

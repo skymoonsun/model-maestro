@@ -100,6 +100,7 @@ For a more detailed setup guide, see [`docs/SETUP.md`](docs/SETUP.md).
 - **Node-Scoped Model Mappings** — Bind a mapping to a specific node so the same display name can resolve to different real names on different backends.
 - **Several Mappings per Display Name** — One display name can map to a different real name on each node (`gpt-oss` → `gpt-oss:120b-cloud` on an Ollama node, `openai/gpt-oss-120b` on an OpenAI-compatible one). Requests are routed across all of those nodes and each node is sent the name it knows the model by.
 - **Model Metadata Without Mappings** — Each model's context length and capabilities are collected when its node is synced (from the provider's model listing, or Ollama's `/api/show`), so a model nobody mapped still reports a real context window instead of a fixed default. Well-known model families fill the gap for providers that publish nothing, and a value can be set by hand with `PATCH /admin/models/{model}/metadata`, which locks it against later syncs.
+- **System Prompts with Conditions and History** — Admin-defined system prompts are injected by scope (user, node, group, model, mapping) and can be narrowed further with conditions on the request — a header, the model, the group, the node or the user, combined with all/any. Every change of content is kept as a version that can be read and restored.
 - **Node-Scoped Routing via Model Prefix** — Force a request to a specific node by prefixing the model name: `node:trmix:kimi-k2.6:latest` routes directly to the node with code `trmix`.
 - **Multi-Node Load Balancing** — Round-robin, weighted and priority-based strategies across Ollama and vLLM nodes.
 - **Antigravity Support** — Google v1internal API proxy via OAuth 2.0. Access Gemini and Claude models through Google's infrastructure as a first-class provider alongside Ollama and vLLM.
@@ -664,6 +665,48 @@ Notes:
 - A credential cannot be deleted while a node still uses it.
 - The encryption key is derived from `CREDENTIAL_ENCRYPTION_KEY`, or from `JWT_SECRET_KEY` when that is unset. **If the key in use changes, stored credentials can no longer be decrypted** (`readable: false`) and their secrets must be sent again. Set a dedicated `CREDENTIAL_ENCRYPTION_KEY` if you ever plan to rotate the JWT secret.
 - For an Antigravity credential, create it with an empty secret, attach it to the node and run the node's Google sign-in: the tokens are stored in the credential.
+
+**System Prompts**
+
+```bash
+# Inject a prompt for one model, but only for requests that carry a header
+curl -X POST http://localhost:8000/admin/system-prompts \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "scope_type": "model",
+    "scope_value": "qwen3:cloud",
+    "prompt": "Answer briefly.",
+    "conditions": {
+      "match": "all",
+      "groups": [{"match": "any", "conditions": [
+        {"source": "header", "key": "x-persona", "op": "equals", "value": "human"},
+        {"source": "user", "op": "regex", "value": "^support-"}
+      ]}]
+    }
+  }'
+
+# Change it (a change of text, target, description or conditions is a new version;
+# "conditions": null removes the conditions)
+curl -X PATCH http://localhost:8000/admin/system-prompts/1 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Answer briefly and cite sources."}'
+
+# History, newest first; one version; bring an earlier one back
+curl http://localhost:8000/admin/system-prompts/1/versions -H "Authorization: Bearer $ADMIN_TOKEN"
+curl http://localhost:8000/admin/system-prompts/1/versions/1 -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -X POST http://localhost:8000/admin/system-prompts/1/versions/1/restore \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+Conditions:
+
+- **Sources:** `header` (needs `key`), `model` (real name), `mapping` (display name), `group`, `node` (name, code or id), `user`.
+- **Operators:** `equals`, `not_equals`, `contains`, `not_contains` (case-insensitive), `regex`, `exists`, `not_exists`.
+- A source that is absent fails every comparison, the negative ones too; use `not_exists` to say "not there".
+- Header conditions see the request headers on `/v1/chat/completions`, `/api/chat` and `/api/generate`. Cookies and credentials are never visible to them.
+- Restoring a version copies its content onto the prompt as a new version; whether the prompt is active and its priority stay as they are. The newest 50 versions of a prompt are kept.
 
 **Tunnel**
 

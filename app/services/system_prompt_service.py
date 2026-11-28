@@ -16,6 +16,8 @@ gracefully to a direct DB read.
 import logging
 from typing import Any, Dict, List, Optional
 
+from app.services import prompt_conditions
+
 logger = logging.getLogger(__name__)
 
 # Ordering used as the tie-breaker when priorities are equal. `user` sits at the
@@ -48,6 +50,7 @@ class SystemPromptService:
                     "scope_value": r.scope_value,
                     "prompt": r.prompt,
                     "priority": r.priority or 0,
+                    "conditions": getattr(r, "conditions", None),
                 }
                 for r in rows
             ]
@@ -86,23 +89,41 @@ class SystemPromptService:
         group: Optional[str],
         node_keys: set,
         user: Optional[str] = None,
+        context: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        """Return prompts whose scope matches, ordered priority desc then rank."""
-        matched: List[Dict[str, Any]] = []
+        """Return prompts whose scope matches and whose conditions hold.
+
+        Ordered priority desc, then scope rank. ``context`` is what conditions
+        are evaluated against (see ``prompt_conditions``); a prompt without
+        conditions always passes.
+        """
+        scoped: List[Dict[str, Any]] = []
         for p in prompts:
             st, sv = p.get("scope_type"), p.get("scope_value")
             if not sv:
                 continue
             if st == "user" and user is not None and sv == user:
-                matched.append(p)
+                scoped.append(p)
             elif st == "mapping" and mapping is not None and sv == mapping:
-                matched.append(p)
+                scoped.append(p)
             elif st == "model" and model is not None and sv == model:
-                matched.append(p)
+                scoped.append(p)
             elif st == "group" and group is not None and sv == group:
-                matched.append(p)
+                scoped.append(p)
             elif st == "node" and sv in node_keys:
-                matched.append(p)
+                scoped.append(p)
+
+        matched: List[Dict[str, Any]] = []
+        for p in scoped:
+            conditions = p.get("conditions")
+            if conditions:
+                try:
+                    if not prompt_conditions.evaluate(conditions, context or {}):
+                        continue
+                except Exception as e:  # noqa: BLE001 — one bad prompt must not cost the others
+                    logger.warning(f"[SystemPrompt] conditions could not be evaluated, prompt skipped: {e}")
+                    continue
+            matched.append(p)
 
         matched.sort(key=lambda p: (-(p.get("priority") or 0), _SCOPE_RANK.get(p.get("scope_type"), 99)))
         return matched
@@ -150,10 +171,15 @@ class SystemPromptService:
         node_code: Optional[str] = None,
         node_id: Optional[Any] = None,
         user: Optional[str] = None,
+        client_headers: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Inject matching system prompts into ``data`` and return the (possibly new)
         request body. Returns ``data`` untouched when nothing matches.
+
+        ``client_headers`` are the request's headers, for prompts whose
+        conditions look at one; without them a header condition can only hold
+        as ``not_exists``.
         """
         if not isinstance(data, dict):
             return data
@@ -173,7 +199,15 @@ class SystemPromptService:
             return data
 
         node_keys = {str(v) for v in (node_name, node_code, node_id) if v not in (None, "")}
-        matched = self._match(prompts, mapping, model, group, node_keys, user=user)
+        context = {
+            "headers": {str(k).lower(): v for k, v in (client_headers or {}).items()},
+            "model": model,
+            "mapping": mapping,
+            "group": group,
+            "node": {"id": node_id, "name": node_name, "code": node_code},
+            "user": user,
+        }
+        matched = self._match(prompts, mapping, model, group, node_keys, user=user, context=context)
         block = self._build_block(matched)
         if not block:
             return data
