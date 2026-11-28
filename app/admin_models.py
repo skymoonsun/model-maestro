@@ -31,6 +31,8 @@ from app.models import (
     VllmModelListItem,
     ModelShowResponse,
     ModelMappingResponse,
+    ModelMetadataResponse,
+    ModelMetadataUpdateRequest,
     SyncCapabilitiesResponse,
     SyncVllmMetaResponse,
 )
@@ -1057,6 +1059,77 @@ async def sync_vllm_meta(admin: str = Depends(verify_admin)):
         failed=failed,
         results=results
     )
+
+
+# =============================================================================
+# Model metadata set by hand (works for models without a mapping)
+# =============================================================================
+
+@router.patch("/{model_name:path}/metadata", response_model=ModelMetadataResponse)
+async def update_model_metadata(
+    model_name: str,
+    payload: ModelMetadataUpdateRequest,
+    admin: str = Depends(verify_admin),
+):
+    """Set a model's context length / capabilities by hand.
+
+    No mapping is needed: the values are written to the model's
+    ``node_models`` rows, so this works for every discovered model. A model
+    hosted on several nodes is updated on all of them.
+
+    Writing a value LOCKS the rows: the next sync does not replace it with
+    what the provider reports. That is the only way to describe models of
+    providers that publish no context window. ``locked: false`` unlocks the
+    rows and returns the model to automatic sync.
+
+    Args:
+        model_name: The real model name, as the node lists it.
+        payload: The fields to change; a field that is not sent is left alone.
+
+    Raises:
+        HTTPException: 400 when nothing was sent, 404 when no node lists the model.
+    """
+    from sqlalchemy import select as _select
+
+    from app.database import async_session_maker
+    from app.models_db import NodeModel
+
+    fields = payload.model_dump(exclude_unset=True)
+    if not fields:
+        raise HTTPException(status_code=400, detail="No fields to update")
+
+    async with async_session_maker() as session:
+        rows = (await session.execute(
+            _select(NodeModel).where(NodeModel.model_name == model_name).order_by(NodeModel.id)
+        )).scalars().all()
+        if not rows:
+            raise HTTPException(status_code=404, detail=f"Model not found on any node: {model_name}")
+
+        sets_a_value = fields.get("context_length") is not None or fields.get("capabilities") is not None
+        for row in rows:
+            if "context_length" in fields:
+                row.context_length = fields["context_length"]
+            if "capabilities" in fields:
+                row.capabilities = fields["capabilities"]
+            if "locked" in fields:
+                row.metadata_locked = bool(fields["locked"])
+            elif sets_a_value:
+                # A value typed in without saying anything about the lock:
+                # lock it, or the next sync would quietly take it back.
+                row.metadata_locked = True
+        await session.commit()
+        first = rows[0]
+        result = ModelMetadataResponse(
+            name=model_name,
+            updated_rows=len(rows),
+            context_length=first.context_length,
+            capabilities=list(first.capabilities) if first.capabilities else None,
+            metadata_locked=bool(first.metadata_locked),
+        )
+
+    # Requests read these values from memory; make the change visible now.
+    await model_mapper.reload_node_metadata()
+    return result
 
 
 # =============================================================================

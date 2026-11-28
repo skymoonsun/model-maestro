@@ -197,7 +197,9 @@ class NodeModelRepository:
         model_family: Optional[str] = None,
         model_capabilities: Optional[Dict[str, Any]] = None,
         digest: Optional[str] = None,
-        modified_at: Optional[str] = None
+        modified_at: Optional[str] = None,
+        context_length: Optional[int] = None,
+        capabilities: Optional[List[str]] = None,
     ) -> NodeModel:
         """Create or update a node model"""
         # Try to find existing
@@ -239,6 +241,15 @@ class NodeModelRepository:
             model.modified_at = modified_dt
             model.last_seen = datetime.now(timezone.utc)
             # is_available korunur — admin manuel set etmis olabilir
+            # Normalised metadata is written only when the sync actually
+            # learned a value: discovery knows nothing about most models on
+            # most rounds, and that must not erase what an earlier round
+            # found. A row locked by an admin is never touched.
+            if not model.metadata_locked:
+                if context_length:
+                    model.context_length = context_length
+                if capabilities is not None:
+                    model.capabilities = capabilities
         else:
             # Create
             model = NodeModel(
@@ -246,6 +257,8 @@ class NodeModelRepository:
                 model_name=model_name,
                 model_size=model_size,
                 model_family=model_family,
+                context_length=context_length,
+                capabilities=capabilities,
                 model_capabilities=model_capabilities,
                 digest=digest,
                 modified_at=modified_dt,

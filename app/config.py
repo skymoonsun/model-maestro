@@ -214,6 +214,10 @@ class ModelMappingManager:
         self._reverse_mappings: Dict[str, List[str]] = {}  # One real_name can have multiple display_names
         self._context_lengths: Dict[str, int] = {}  # display_name -> context_length (token)
         self._capabilities: Dict[str, List[str]] = {}  # display_name -> capabilities
+        # What the nodes themselves report, keyed by the REAL model name. The
+        # only source for a model that has no mapping (most of them).
+        self._node_context_lengths: Dict[str, int] = {}
+        self._node_capabilities: Dict[str, List[str]] = {}
         self._cache_loaded = False
 
         # Ensure cache directory exists
@@ -249,6 +253,58 @@ class ModelMappingManager:
         self._reverse_mappings = reverse
         self._context_lengths = context_lengths
         self._capabilities = capabilities
+
+    def _index_node_metadata(self, rows: Iterable[Any]) -> None:
+        """Rebuild the node-reported metadata from ``(model_name, context_length, capabilities)`` rows.
+
+        Context length: the smallest value among the nodes that host the
+        model (see ``lowest_context_by_name``). Capabilities: those of the
+        first row that reports any.
+        """
+        from app.model_metadata import lowest_context_by_name
+
+        rows = list(rows)
+        capabilities: Dict[str, List[str]] = {}
+        for name, _context_length, caps in rows:
+            if name and caps and name not in capabilities:
+                capabilities[name] = list(caps)
+        self._node_context_lengths = lowest_context_by_name(rows)
+        self._node_capabilities = capabilities
+
+    def _node_metadata_for(self, model_name: str, store: Dict[str, Any]) -> Optional[Any]:
+        """Node-reported value for a name: the name itself, then each real name it maps to."""
+        if model_name in store:
+            return store[model_name]
+        for real_name in self.get_all_real_names(model_name):
+            if real_name in store:
+                return store[real_name]
+        return None
+
+    async def _load_node_metadata(self, session: Any) -> None:
+        """Read what the nodes report about their models. A failure leaves the previous values."""
+        try:
+            from sqlalchemy import or_, select
+            from app.models_db import NodeModel
+
+            rows = (await session.execute(
+                select(NodeModel.model_name, NodeModel.context_length, NodeModel.capabilities)
+                .where(or_(NodeModel.context_length.isnot(None), NodeModel.capabilities.isnot(None)))
+                .order_by(NodeModel.id)
+            )).all()
+        except Exception as e:  # noqa: BLE001 — missing metadata must not drop the mappings
+            print(f"Error loading node model metadata: {e}")
+            return
+        self._index_node_metadata(rows)
+
+    async def reload_node_metadata(self) -> None:
+        """Refresh the node-reported metadata after a node sync changed it."""
+        try:
+            from app.database import async_session_maker
+
+            async with async_session_maker() as session:
+                await self._load_node_metadata(session)
+        except Exception as e:  # noqa: BLE001
+            print(f"Error reloading node model metadata: {e}")
 
     def _load_from_cache_file(self) -> bool:
         """Load model mappings from JSON cache file"""
@@ -360,6 +416,7 @@ class ModelMappingManager:
             async with async_session_maker() as session:
                 repo = ModelMappingRepository(session)
                 rows = [self._row_dict(m) for m in await repo.list_all()]
+                await self._load_node_metadata(session)
 
             self._index_rows(rows)
             self._cache_loaded = True
@@ -543,7 +600,11 @@ class ModelMappingManager:
     def get_context_length(self, model_name: str) -> Optional[int]:
         """
         Model için context uzunluğunu döner.
-        Önce display_name ile, sonra real_name ile arar.
+
+        Sıra, en özgülden en genele: mapping (display adıyla, sonra real ad
+        üzerinden) -> node'un bildirdiği değer -> bilinen model ailesi.
+        Admin mapping'e elle bir değer yazdıysa sağlayıcının söylediğini ezer;
+        ölçülmüş değer de aile tablosunu ezer.
 
         Args:
             model_name: Model adı (display name veya real name)
@@ -561,6 +622,17 @@ class ModelMappingManager:
             if dn in self._context_lengths:
                 return self._context_lengths[dn]
 
+        # No value on a mapping: what the node reports for the model.
+        measured = self._node_metadata_for(model_name, self._node_context_lengths)
+        if measured:
+            return measured
+
+        # Nothing measured: the documented window of a well-known family.
+        from app.model_metadata import known_context_length
+        for name in dict.fromkeys([model_name, *self.get_all_real_names(model_name)]):
+            known = known_context_length(name)
+            if known:
+                return known
         return None
 
     def get_capabilities(self, model_name: str) -> Optional[List[str]]:
@@ -578,7 +650,8 @@ class ModelMappingManager:
             if dn in self._capabilities:
                 return self._capabilities[dn]
 
-        return None
+        # No value on a mapping: what the node reports for the model.
+        return self._node_metadata_for(model_name, self._node_capabilities)
 
     def get_all_context_lengths(self) -> Dict[str, int]:
         """Get all context lengths"""

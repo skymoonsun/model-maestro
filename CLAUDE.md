@@ -77,6 +77,8 @@ pytest + httpx AsyncClient kullan.
 
 - **Ollama-native istemci OpenAI uyumlu node'dan hizmet alabilir** (`app/ollama_openai_bridge.py`). `openai`/`vllm` node'unda `/api/chat` ve `/api/embed(dings)` yoktur; URL `/v1/chat/completions` / `/v1/embeddings`'e gider (`NATIVE_TO_OPENAI_ENDPOINT`, `compose_upstream_url`), gövde OpenAI biçimine çevrilir (`options` → parametreler, `format` → `response_format`, `images` → içerik parçaları, tool çağrısı argümanları → JSON metni + id) ve yanıt geri çevrilir: akışsız `openai_completion_to_ollama`, akışta `OpenAIStreamToOllama` (SSE satırı girer, NDJSON çerçevesi çıkar). Çeviri DENEME başına kararlaştırılır (`is_bridged(endpoint, current_node_type)`): failover Ollama node'undan OpenAI node'una (ya da tersine) geçince çeviri kendiliğinden açılır/kapanır, çünkü `current_data` hep istemcinin gönderdiği native gövde olarak kalır ve yalnız `wire_data` çevrilir.
 
+- **Mapping'i olmayan modelin de context length'i ve capabilities'i vardır.** Senkron sırasında `node_models.context_length` / `capabilities` doldurulur: OpenAI uyumlu node'da `/models` yanıtının alanından (`max_model_len`, `context_length`, `max_input_tokens`, `context_window`), Ollama'da eksik satırlar için `/api/show`'dan (`_backfill_ollama_metadata`). `ModelMappingManager` bunları bellekte tutar; arama sırası en özgülden genele: **mapping > node'un bildirdiği > bilinen model ailesi (`app/model_metadata.py`) > varsayılan**. Aynı model birden çok node'daysa context length'in EN KÜÇÜĞÜ alınır (değer `num_ctx` olarak upstream'e gider; fazla vaat runtime hatasıdır). Elle girilen değer (`PATCH /admin/models/{ad}/metadata`) satırı kilitler (`metadata_locked`); senkron kilitli satıra dokunmaz.
+
 ### Gotcha'lar & Tuzaklar
 <!-- Bilmeden düşülen hatalar, dikkat edilmesi gerekenler -->
 - "Var mı yok mu" kontrollerinde `select(Model).where(...)` + `scalar_one_or_none()` kullanma — birden fazla satır `MultipleResultsFound` ile 500 üretir. `.limit(1)` ekle (regresyon: `tests/test_user_node_repository.py`).
@@ -117,6 +119,11 @@ pytest + httpx AsyncClient kullan.
 - **Köprü yalnız genel HTTP yolundadır.** Bedrock / Cursor / Antigravity `/api/chat`'i hâlâ karşılamaz (`_CHAT_COMPLETION_ENDPOINTS` native ucu içermez). Köprülü akışta Kimi/DeepSeek'in metne gömülü tool çağrısı ayrıştırması da çalışmaz (o kod `/v1` istemcisinin SSE dalındadır). `/api/generate` köprülenmez.
 - **Varsayılan `max_tokens` eklemesi `options.num_predict`'i istemcinin sınırı sayar.** Yoksa eklenen varsayılan, köprünün `num_predict`'ten türeteceği `max_tokens`'ın önüne geçerdi. Negatif `num_predict` ("sınırsız") hiçbir şey göndermez; o durumda varsayılan yine eklenir.
 
+- **Senkron "bir şey öğrenmediyse" metadata'yı SİLMEZ.** `NodeModelRepository.upsert` `context_length`/`capabilities`'i yalnız gerçek bir değer geldiğinde yazar; keşif çoğu turda `None` döndürür ve bu, önceki turun bulduğunu silmemeli. Node metadata'sı değişince `model_mapper.reload_node_metadata()` çağır (senkron ve elle ayar ucu çağırıyor) — yoksa istekler bellekteki eski değeri okur. Bu iki sözlük JSON önbellek dosyasına yazılmaz: veritabanı yokken boş kalır ve arama aile tablosuna/varsayılana düşer.
+- **Mapping'siz modelin capabilities'i artık biliniyor olabilir**, dolayısıyla `_strip_images_from_messages` Ollama'nın `vision` bildirmediği mapping'siz modellerde görselleri ayıklar (önceden `None` = "bilmiyoruz, dokunma" idi). OpenAI uyumlu node'lar capabilities bildirmediği için orada davranış değişmedi.
+- `/api/show` doldurması yalnız Ollama node'larında ve yalnız eksik satırlar için çalışır (eşzamanlılık 8, art arda 5 taşıma hatasında o tur node bırakılır; HTTP durum hatası modelin sorunudur, sayaca yazılmaz). İstekler node'un sırlarıyla (`upstream_auth_headers`) gider.
+- `tests/_sqlite_session.py` ARRAY kolonlarını da taşır (JSON listesi olarak gidip gelir; dizi operatörü yok). `detect_types` açıldığı için sqlite3'ün kendi `date`/`timestamp` dönüştürücüleri metne sabitlendi — kaldırırsan SQLAlchemy metin beklediği yerde nesne alır.
+
 ### Çözülen Problemler
 <!-- Bug fix'ler ve çözüm yaklaşımları — gelecekte referans için -->
 - 2026-11: Hata ve güvenlik düzeltmeleri paketi — sabit-zamanlı admin karşılaştırması, deaktivasyonda token cache temizliği, node sır maskeleme + eski audit satırları için migration `e9a1c5d7b3f2`, üye-model isteğinde erişim kontrolü, log/istatistik doğruluğu, gzip akış, OAuth token kalıcılığı, Claude akış hataları.
@@ -129,6 +136,8 @@ pytest + httpx AsyncClient kullan.
 - 2026-11: Bir görünen ada birden çok mapping (migration `e8f0a2c4b6d5`) — yönetici sınıfı çoklu kayda çevrildi, node başına ad çözümü, yazarken belirsizlik reddi, `old_real_name` / `?real_name=` sözleşmesi, mapping sayfası uyarlandı. Gerçek Postgres 15'te doğrulandı; geri alma, bir adın birden çok mapping'i varken çalışmayı reddeder (hangisini atacağını seçmez).
 
 - 2026-11: Ollama-native ↔ OpenAI köprüsü — `/api/chat` ve embedding uçları `openai`/`vllm` node'larında çalışıyor (istek ve yanıt çevirisi, akış dahil; deneme başına karar). Gerçek bir sağlayıcıyla denenmedi; testler sahte upstream'e karşı iki failover döngüsünü sürüyor (`tests/test_native_chat_on_openai_nodes.py`).
+
+- 2026-11: Mapping'siz model metadata'sı (migration `f0a2c4b6d8e7`) — `node_models`'te normalize context length/capabilities, keşifte ve Ollama `/api/show` ile doldurma, yöneticide arama sırası, bilinen aile tablosu, elle ayar ucu ve kilit. Tüm migration zinciri (44 adım) gerçek Postgres 15'te sıfırdan doğrulandı. Eksik bırakılanlar: gruplarda `is_context_source`, "sync capabilities" eyleminin mapping'siz satırları da tazelemesi, katalog arayüzü.
 
 ### Performans Notları
 <!-- Bottleneck'ler, optimizasyon fırsatları, benchmark'lar -->

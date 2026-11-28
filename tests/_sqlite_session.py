@@ -1,12 +1,16 @@
 """In-memory SQLite stand-in for the async Postgres session.
 
 Lets a test run the gateway's real SQLAlchemy statements (aggregates,
-filters, joins) against real rows without a live Postgres. JSONB columns are
-created as SQLite JSON, so tables such as ``nodes`` can be used directly.
-ARRAY columns can be created too but only ever hold NULL here (SQLite cannot
-bind a list): leave them unset, or pass a stand-in table through ``ddl=``.
+filters, joins) against real rows without a live Postgres. Postgres-only
+column types are stood in for: JSONB is created as SQLite JSON and ARRAY as a
+JSON-encoded list, so tables such as ``nodes``, ``node_models`` and
+``model_mappings`` can be created and used directly. ARRAY columns round-trip
+lists but support no array operators; a table that needs those still takes a
+stand-in through ``ddl=``.
 """
 
+import json
+import sqlite3
 from contextlib import asynccontextmanager
 from typing import Iterable
 
@@ -21,9 +25,22 @@ def _jsonb_as_sqlite_json(element, compiler, **kw):
     return "JSON"
 
 
+# ARRAY gets its own declared type so that a converter can turn the stored
+# JSON text back into a list before SQLAlchemy's ARRAY processor sees it.
+_ARRAY_DECLTYPE = "PGARRAY"
+
+
 @compiles(ARRAY, "sqlite")
-def _array_as_sqlite_json(element, compiler, **kw):
-    return "JSON"
+def _array_as_json_list(element, compiler, **kw):
+    return _ARRAY_DECLTYPE
+
+
+sqlite3.register_adapter(list, json.dumps)
+sqlite3.register_converter(_ARRAY_DECLTYPE, json.loads)
+# detect_types also switches on sqlite3's own date/timestamp converters, which
+# would hand SQLAlchemy objects where it expects text. Keep those as text.
+sqlite3.register_converter("date", bytes.decode)
+sqlite3.register_converter("timestamp", bytes.decode)
 
 
 class AsyncSessionAdapter:
@@ -63,7 +80,7 @@ def open_sqlite_session(tables: Iterable, ddl: Iterable[str] = ()) -> AsyncSessi
     ``ddl`` holds raw CREATE statements for stand-ins of tables whose real
     definition uses Postgres-only column types.
     """
-    engine = create_engine("sqlite://")
+    engine = create_engine("sqlite://", connect_args={"detect_types": sqlite3.PARSE_DECLTYPES})
     for table in tables:
         table.create(engine)
     with engine.begin() as connection:

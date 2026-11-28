@@ -366,7 +366,13 @@ class NodeModel(Base):
     model_name = Column(String(255), nullable=False, index=True)  # Real model name (glm-5:cloud)
     model_size = Column(BigInteger, nullable=True)  # Model size in bytes
     model_family = Column(String(100), nullable=True)  # "glm", "qwen", "llama"
-    model_capabilities = Column(JSONB, nullable=True)  # {"completion": true, "vision": true}
+    model_capabilities = Column(JSONB, nullable=True)  # raw details as the node listed them
+    # Normalised metadata collected at sync time (app/model_metadata.py). For a
+    # model without a mapping these are the only source of its context window
+    # and capabilities.
+    context_length = Column(Integer, nullable=True)  # tokens
+    capabilities = Column(ARRAY(String), nullable=True)  # ["completion", "tools", "vision", ...]
+    metadata_locked = Column(Boolean, default=False, nullable=False, server_default='false')  # set by hand: sync leaves it alone
     digest = Column('model_digest', String(255), nullable=True)  # Model digest/SHA (DB: model_digest)
     modified_at = Column(DateTime(timezone=True), nullable=True)  # Last modified from Ollama
     last_seen = Column(DateTime(timezone=True), server_default=func.now())  # When last detected

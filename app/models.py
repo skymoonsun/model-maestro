@@ -565,6 +565,27 @@ class OllamaNodeUpdate(BaseModel):
     credential_id: Optional[int] = None  # Vault credential; on update 0 detaches it
 
 
+class ModelMetadataUpdateRequest(BaseModel):
+    """Set a model's context length / capabilities by hand.
+
+    A field that is not sent is left alone. Sending ``context_length`` or
+    ``capabilities`` locks the model's rows, so a later sync does not put the
+    provider's value back; ``locked: false`` unlocks them again.
+    """
+    context_length: Optional[int] = Field(None, gt=0)
+    capabilities: Optional[List[str]] = None
+    locked: Optional[bool] = None
+
+
+class ModelMetadataResponse(BaseModel):
+    """A model's metadata after it was set by hand."""
+    name: str
+    updated_rows: int
+    context_length: Optional[int] = None
+    capabilities: Optional[List[str]] = None
+    metadata_locked: bool = False
+
+
 class CredentialCreate(BaseModel):
     """Create a reusable provider credential."""
     name: str

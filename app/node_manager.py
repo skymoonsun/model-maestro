@@ -7,6 +7,7 @@ from datetime import datetime
 import httpx
 
 from app.upstream_urls import compose_upstream_url, is_openai_compatible
+from app.model_metadata import context_length_from_openai_model, context_length_from_show
 from app.node_credentials import (
     CredentialUnavailable,
     headers_to_persist,
@@ -369,7 +370,8 @@ class NodeManager:
                                         "digest": None,
                                         "modified_at": None,
                                         "details": {"max_model_len": model.get("max_model_len")},
-                                        "family": None
+                                        "family": None,
+                                        "context_length": context_length_from_openai_model(model),
                                     })
                             else:
                                 models = data.get("models", [])
@@ -401,7 +403,8 @@ class NodeManager:
                         "digest": None,
                         "modified_at": None,
                         "details": {"max_model_len": model.get("max_model_len")},
-                        "family": None
+                        "family": None,
+                        "context_length": context_length_from_openai_model(model),
                     })
             else:
                 # Ollama returns {"models": [{"name": "...", ...}]}
@@ -505,15 +508,26 @@ class NodeManager:
                 model_family=model_data.get("family"),
                 model_capabilities=model_data.get("details"),
                 digest=model_data.get("digest"),
-                modified_at=model_data.get("modified_at")
+                modified_at=model_data.get("modified_at"),
+                context_length=model_data.get("context_length"),
             )
             synced_models.append(model_data["name"])
 
         # Delete models that are no longer hosted on the node
         await model_repo.delete_stale_models(node_id, synced_models)
 
+        # An Ollama listing carries no context length or capabilities; ask
+        # /api/show for the models that still lack them.
+        if getattr(node, 'node_type', 'ollama') == 'ollama':
+            await self._backfill_ollama_metadata(session, node, secrets)
+
         # Invalidate cache (Redis + memory)
         await self.invalidate_cache()
+
+        # Context lengths / capabilities are served from the mapping
+        # manager's memory; let it see what this sync learned.
+        from app.config import model_mapper
+        await model_mapper.reload_node_metadata()
 
         return {
             "success": True,
@@ -524,6 +538,93 @@ class NodeManager:
             "total_models": len(synced_models)
         }
     
+    # /api/show calls made at once per node, and the number of consecutive
+    # transport failures after which the node is left alone for this round.
+    _BACKFILL_CONCURRENCY = 8
+    _BACKFILL_GIVE_UP = 5
+
+    async def _backfill_ollama_metadata(self, session, node: Any, secrets: Any) -> None:
+        """Fill in context length / capabilities of an Ollama node's models from ``/api/show``.
+
+        Only rows that still lack a value are asked about — asking for every
+        model on every sync would be dozens of requests per node — and rows
+        locked by an admin are never touched. The HTTP calls run concurrently;
+        the rows are updated afterwards, one by one (a session must not be
+        used concurrently).
+
+        Never raises: metadata is a convenience and must not fail a node sync.
+        """
+        from sqlalchemy import or_, select
+        from app.models_db import NodeModel
+
+        try:
+            rows = (await session.execute(
+                select(NodeModel).where(
+                    NodeModel.node_id == node.id,
+                    NodeModel.metadata_locked.is_(False),
+                    or_(NodeModel.context_length.is_(None), NodeModel.capabilities.is_(None)),
+                ).order_by(NodeModel.id)
+            )).scalars().all()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[NodeSync] metadata backfill query failed for node {node.id}: {e}")
+            return
+        if not rows:
+            return
+
+        base = (secrets.base_url or node.base_url or "").rstrip("/")
+        headers = upstream_auth_headers(
+            secrets.bearer_key, secrets.headers_for(getattr(node, 'headers', None))
+        )
+        client = await self.get_client()
+        gate = asyncio.Semaphore(self._BACKFILL_CONCURRENCY)
+        failures = 0
+
+        async def describe(model_name: str) -> Optional[Dict[str, Any]]:
+            nonlocal failures
+            async with gate:
+                if failures >= self._BACKFILL_GIVE_UP:
+                    return None
+                try:
+                    response = await client.post(
+                        f"{base}/api/show",
+                        json={"model": model_name, "name": model_name},
+                        headers=headers,
+                        timeout=15,
+                    )
+                except Exception:  # noqa: BLE001 — transport error: the node does not answer
+                    failures += 1
+                    return None
+                # The node answered, so it is alive — whatever it said.
+                failures = 0
+                if response.status_code >= 400:
+                    # This MODEL's problem (retired, broken file ...): it must
+                    # not count against the node, or a few dead models would
+                    # block the healthy ones next to them.
+                    return None
+                try:
+                    data = response.json()
+                except ValueError:
+                    return None
+                return data if isinstance(data, dict) else None
+
+        try:
+            answers = await asyncio.gather(*(describe(row.model_name) for row in rows))
+            filled = 0
+            for row, data in zip(rows, answers):
+                if not data:
+                    continue
+                context_length = context_length_from_show(data)
+                if context_length:
+                    row.context_length = context_length
+                capabilities = data.get("capabilities")
+                if isinstance(capabilities, list) and capabilities:
+                    row.capabilities = [str(c) for c in capabilities]
+                filled += 1
+            await session.commit()
+            logger.info(f"[NodeSync] node {node.id}: metadata read for {filled}/{len(rows)} models")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[NodeSync] metadata backfill failed for node {node.id}: {e}")
+
     async def _sync_node_with_own_session(self, node_id: int) -> Dict[str, Any]:
         """Sync a single node using its own DB session (safe for concurrent use)."""
         from app.database import async_session_maker
