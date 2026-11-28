@@ -112,6 +112,7 @@ For a more detailed setup guide, see [`docs/SETUP.md`](docs/SETUP.md).
 - **Cursor AI Support** — Connect Cursor API keys via the `cursor` node type. Automatically routes OpenAI-compatible requests to Cursor's backend (StandardAgents proxy or Cursor directly) with health checks and model discovery.
 - **Public Tunnel** — One-click Cloudflare (quick or named tunnel) and ngrok integration to expose your local API publicly without manual setup.
 - **Model Groups** — Group models into logical units with fallback chains. Requests dynamically resolve to the best member based on capability tags (vision, tools) and strategy.
+- **Flow Routing** — A model group can be routed by a flow: a small graph in which routers send a request to a member by rule (input size, tools, vision, streaming, caller), by score (latency, load, error rate or cost), by weighted or canary split, or in turn — and status edges say where a request goes when a member fails with a given status, including retrying it with a delay and cooling it down.
 - **Node Health Management** — Automatic health checks, model discovery and availability tracking for Ollama, vLLM, Antigravity, Bedrock **and Cursor** nodes.
 - **Per-Node Warmup Toggle** — Enable or disable model warmup per node via admin UI.
 - **Drag-and-Drop Node Priority** — Reorder node cards in the admin panel to update fallback priority visually.
@@ -665,6 +666,44 @@ Notes:
 - A credential cannot be deleted while a node still uses it.
 - The encryption key is derived from `CREDENTIAL_ENCRYPTION_KEY`, or from `JWT_SECRET_KEY` when that is unset. **If the key in use changes, stored credentials can no longer be decrypted** (`readable: false`) and their secrets must be sent again. Set a dedicated `CREDENTIAL_ENCRYPTION_KEY` if you ever plan to rotate the JWT secret.
 - For an Antigravity credential, create it with an empty secret, attach it to the node and run the node's Google sign-in: the tokens are stored in the credential.
+
+**Flow routing**
+
+A group whose `strategy` is `flow` is routed by the graph in its `flow_config`:
+
+```bash
+curl -X PUT http://localhost:8000/admin/model-groups/fast \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "strategy": "flow",
+    "flow_config": {
+      "nodes": [
+        {"id": "in", "type": "entry"},
+        {"id": "size", "type": "router", "router": "rule"},
+        {"id": "big", "type": "member", "member_id": 11},
+        {"id": "small", "type": "member", "member_id": 12},
+        {"id": "spare", "type": "member", "member_id": 13}
+      ],
+      "edges": [
+        {"id": "e0", "from": "in", "to": "size", "kind": "route"},
+        {"id": "e1", "from": "size", "to": "big", "kind": "route",
+         "when": {"conditions": [{"field": "input_chars", "op": ">", "value": 8000}]}},
+        {"id": "e2", "from": "size", "to": "small", "kind": "route", "when": {"else": true}},
+        {"id": "retry", "from": "big", "to": "big", "kind": "status", "when": {"codes": [429]},
+         "action": {"max_retries": 2, "retry_delay_sec": 1, "cooldown_sec": 60}},
+        {"id": "s1", "from": "big", "to": "spare", "kind": "status", "when": {"codes": ["5xx", 429]}}
+      ],
+      "default_target": "small"
+    }
+  }'
+```
+
+- **Nodes:** one `entry`, `router`s and `member`s (`member_id` is the id of a member of this group).
+- **Routers:** `rule` (edges with `conditions` on `input_chars`, `message_count`, `has_vision`, `has_tools`, `stream`, `username`, plus exactly one `else` edge), `score` (`score_metric`: `latency`, `load`, `error_rate` or `cost` — the member's `cost_per_1m`), `weighted` / `canary` (`when.weight`), `round_robin`.
+- **Status edges** leave a member: `when.codes` lists the statuses they answer to (`"4xx"` / `"5xx"` or numbers; none = any failure) and `when.node_scope` can limit them to failures on given nodes. An edge back to the same member retries it; its `action` sets how often, the pause, and a cooldown afterwards. A node that cannot be reached counts as 503.
+- After a failure the flow decides who is next. When it has nowhere left to go — no matching edge, and `default_target` already used — the request fails; the group's other members are **not** tried.
+- A flow is validated when saved (`422` with every problem). An unfinished flow may be stored while the group uses another strategy; switching to `flow` needs one in which a member can be reached from the entry.
 
 **System Prompts**
 

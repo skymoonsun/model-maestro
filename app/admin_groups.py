@@ -4,7 +4,7 @@ Requires admin token for authentication.
 """
 
 from fastapi import APIRouter, Depends, HTTPException
-from typing import List
+from typing import Any, Dict, List, Optional
 from collections import defaultdict
 
 from sqlalchemy import select
@@ -23,6 +23,12 @@ from app.models import (
 )
 from app.auth import verify_admin
 from app.config import model_group_manager
+from app.flow_schema import (
+    FlowValidationError,
+    has_reachable_member,
+    scrub_member_from_flow,
+    validate_flow_config,
+)
 from app.repositories.model_group_repository import ModelGroupRepository
 from app.database import async_session_maker
 from app.models_db import ModelGroup, ModelGroupMember, model_group_member_nodes
@@ -270,6 +276,24 @@ async def update_model_group(
                 detail=f"Model group '{name}' not found"
             )
 
+        # The flow, when one is sent, is checked before anything is changed.
+        # An unfinished flow may be stored while the group uses another
+        # strategy; USING the flow strategy needs one that leads to a member.
+        flow_sent = "flow_config" in request.model_fields_set
+        flow_after = request.flow_config if flow_sent else getattr(current_group, "flow_config", None)
+        if flow_sent and request.flow_config is not None:
+            member_ids = {m.id for m in await repo.get_members_by_group_name(name)}
+            try:
+                validate_flow_config(request.flow_config, member_ids)
+            except FlowValidationError as exc:
+                raise HTTPException(status_code=422, detail={"flow_config": exc.errors})
+        strategy_after = request.strategy if request.strategy is not None else current_group.strategy
+        if strategy_after == "flow" and (flow_sent or request.strategy is not None):
+            if not isinstance(flow_after, dict) or not has_reachable_member(flow_after):
+                raise HTTPException(status_code=422, detail={"flow_config": [
+                    "the flow strategy needs a flow in which a member can be reached from the entry",
+                ]})
+
         # Handle name change
         if request.name is not None and request.name != name:
             # Check uniqueness for new name
@@ -300,6 +324,8 @@ async def update_model_group(
             update_data["fail_cache_enabled"] = request.fail_cache_enabled
         if request.fail_cache_ttl is not None:
             update_data["fail_cache_ttl"] = request.fail_cache_ttl
+        if flow_sent:
+            current_group.flow_config = request.flow_config
 
         # Apply any remaining updates
         if update_data:
@@ -460,6 +486,7 @@ async def add_group_member(
             is_fallback_413=request.is_fallback_413,
             is_metadata_source=request.is_metadata_source,
             is_vision_source=bool(request.is_vision_source),
+            cost_per_1m=request.cost_per_1m,
             is_active=request.is_active,
             preferred_node_ids=request.preferred_node_ids,
         )
@@ -537,6 +564,8 @@ async def update_group_member(
             member.is_metadata_source = request.is_metadata_source
         if request.is_vision_source is not None:
             member.is_vision_source = request.is_vision_source
+        if request.cost_per_1m is not None:
+            member.cost_per_1m = request.cost_per_1m
         if request.is_active is not None:
             member.is_active = request.is_active
         if request.preferred_node_ids is not None:
@@ -583,8 +612,12 @@ async def remove_group_member(
                 detail=f"Member with id {member_id} not found in group '{name}'"
             )
 
-        # Remove member
+        # Remove member, and take it out of the group's flow: a node or an
+        # edge that points at a member that no longer exists must not stay.
+        deleted_member_id = member.id
         await repo.remove_member(name, member.model_display_name)
+        if isinstance(getattr(group, "flow_config", None), dict):
+            group.flow_config = scrub_member_from_flow(group.flow_config, deleted_member_id)
         await session.commit()
 
         await model_group_manager.reload()
@@ -615,10 +648,19 @@ async def _build_group_detail_response(
         max_failover_retries=group.max_failover_retries,
         fail_cache_enabled=bool(getattr(group, "fail_cache_enabled", False)),
         fail_cache_ttl=getattr(group, "fail_cache_ttl", None) or 600,
+        flow_config=_dict_or_none(getattr(group, "flow_config", None)),
         created_at=created_at.isoformat() if created_at else None,
         updated_at=updated_at.isoformat() if updated_at else None,
         members=await _members_to_response(session, members),
     )
+
+
+def _dict_or_none(value: Any) -> Optional[Dict[str, Any]]:
+    return value if isinstance(value, dict) else None
+
+
+def _number_or_none(value: Any) -> Optional[float]:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 async def _members_to_response(
@@ -651,6 +693,7 @@ async def _members_to_response(
             is_fallback_413=m.is_fallback_413,
             is_metadata_source=m.is_metadata_source,
             is_vision_source=bool(getattr(m, "is_vision_source", False)),
+            cost_per_1m=_number_or_none(getattr(m, "cost_per_1m", None)),
             is_active=m.is_active,
             preferred_node_ids=by_mid.get(m.id, []),
         )

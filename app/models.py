@@ -942,6 +942,9 @@ class ModelGroupMemberRequest(BaseModel):
     # Optional: this model is also the update body, and a client that does
     # not know the flag must not reset it. None = false on create, unchanged on update.
     is_vision_source: Optional[bool] = None
+    # Price per million tokens, used by a flow's cost-based score router.
+    # Optional for the same reason: None = unknown on create, unchanged on update.
+    cost_per_1m: Optional[float] = Field(default=None, ge=0)
     is_active: bool = True
     preferred_node_ids: Optional[List[int]] = None
     preferred_node_id: Optional[int] = None  # deprecated: use preferred_node_ids
@@ -981,6 +984,9 @@ class ModelGroupUpdateRequest(BaseModel):
     max_failover_retries: Optional[int] = None
     fail_cache_enabled: Optional[bool] = None
     fail_cache_ttl: Optional[int] = Field(default=None, ge=1)
+    # The graph of the 'flow' strategy (app/flow_schema.py). Left out =
+    # unchanged; an explicit null removes it.
+    flow_config: Optional[Dict[str, Any]] = None
 
 
 class ModelGroupMemberResponse(BaseModel):
@@ -994,6 +1000,7 @@ class ModelGroupMemberResponse(BaseModel):
     is_fallback_413: bool = False
     is_metadata_source: bool = False
     is_vision_source: bool = False
+    cost_per_1m: Optional[float] = None
     is_active: bool = True
     preferred_node_ids: List[int] = []
 
@@ -1026,6 +1033,7 @@ class ModelGroupDetailResponse(BaseModel):
     max_failover_retries: Optional[int] = None
     fail_cache_enabled: bool = False
     fail_cache_ttl: int = 600
+    flow_config: Optional[Dict[str, Any]] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     members: List[ModelGroupMemberResponse] = []

@@ -905,6 +905,7 @@ class ModelGroupManager:
                     self._groups[group.name] = {
                         "group": group,
                         "members": active_members,
+                        "flow": self._parse_flow(group, members),
                     }
                     all_member_ids.extend(m.id for m in active_members)
 
@@ -930,9 +931,47 @@ class ModelGroupManager:
             self._groups = {}
             self._member_node_prio = {}
 
+    @staticmethod
+    def _parse_flow(group: Any, members: List[Any]) -> Optional[Any]:
+        """The group's flow, ready to be walked — only when the group uses the flow strategy.
+
+        A stored flow that no longer validates (it should not happen: flows
+        are checked when saved) yields None, and the group is then resolved
+        like a priority group instead of failing every request.
+        """
+        if getattr(group, "strategy", None) != "flow":
+            return None
+        raw = getattr(group, "flow_config", None)
+        if not isinstance(raw, dict):
+            return None
+        try:
+            from app.flow_schema import validate_flow_config
+
+            return validate_flow_config(raw, {m.id for m in members})
+        except Exception as e:  # noqa: BLE001
+            print(f"[ModelGroupManager] Flow of group '{getattr(group, 'name', '?')}' is not usable: {e}")
+            return None
+
     def is_group(self, model_name: str) -> bool:
         """Check if a model name is a group"""
         return model_name in self._groups
+
+    def get_strategy(self, group_name: Optional[str]) -> Optional[str]:
+        """The strategy of a group, or None when there is no such group."""
+        entry = self._groups.get(group_name) if group_name else None
+        return getattr(entry["group"], "strategy", None) if entry else None
+
+    def get_flow(self, group_name: Optional[str]) -> Optional[Any]:
+        """The validated flow of a group that uses the flow strategy, else None."""
+        entry = self._groups.get(group_name) if group_name else None
+        return entry.get("flow") if entry else None
+
+    def member_by_id(self, group_name: Optional[str], member_id: Optional[int]) -> Optional[Any]:
+        """An ACTIVE member of a group by its id, or None."""
+        entry = self._groups.get(group_name) if group_name else None
+        if not entry or member_id is None:
+            return None
+        return next((m for m in entry["members"] if m.id == member_id), None)
 
     def _detect_vision_request(self, messages: List[Dict[str, Any]]) -> bool:
         """
@@ -1119,6 +1158,22 @@ class ModelGroupManager:
 
         if not members:
             logger.warning(f"[ModelGroupManager] Group '{model_name}' has no active members")
+            return model_name, None, None
+
+        # A group on the flow strategy is resolved by walking its flow. The
+        # graph is explicit about everything, vision included (a rule can test
+        # has_vision), so none of the selection below applies. A flow that
+        # leads to no usable member falls back to the group's priority order
+        # rather than failing the request.
+        flow = group_data.get("flow")
+        if flow is not None:
+            from app import flow_routing
+
+            flow_member = await flow_routing.pick_initial(model_name, flow, request_data, self)
+            if flow_member is None:
+                flow_member = self._select_by_strategy(members, "priority", model_name)
+            if flow_member is not None:
+                return await self._resolve_selected(flow_member, request_data, _seen)
             return model_name, None, None
 
         # Detect if vision capability is needed

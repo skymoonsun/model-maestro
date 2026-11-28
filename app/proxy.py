@@ -24,6 +24,7 @@ except ImportError:
             return _json_lib.dumps(obj, ensure_ascii=False, indent=2).encode('utf-8')
         return _json_lib.dumps(obj, ensure_ascii=False).encode('utf-8')
 
+import asyncio
 import json
 import logging
 import re
@@ -40,6 +41,7 @@ from app.user_manager import user_manager
 from app.auth import get_current_user
 from app.google_proxy import proxy_antigravity_request
 from app.services import attempt_trail
+from app import flow_routing
 from app.node_credentials import CredentialUnavailable, resolve_node_secrets, routing_node_dict
 from app.ollama_openai_bridge import (
     OpenAIStreamToOllama,
@@ -215,6 +217,10 @@ def _stream_error_frames(
         "done": True,
     }
     return [_json_dumps(payload) + b'\n']
+
+# A flow's self-loop may ask for a pause before a member is retried. The
+# request is waiting on it, so the pause is capped however it was configured.
+FLOW_MAX_RETRY_DELAY_SEC = 10.0
 
 # Default maximum retries for failover (will try all fallback members in group).
 # A model group can override this via ModelGroup.max_failover_retries; see
@@ -1333,6 +1339,10 @@ class OllamaProxy:
             return False
         if status_code in self.MODEL_GROUP_FAILOVER_STATUS_CODES:
             return True
+        # A flow group also fails over on every status its status edges name
+        # (an edge without codes names them all).
+        if flow_routing.handles_status(model_group_manager.get_flow(original_group), status_code):
+            return True
         # 400/401/403 that belongs to the ACCOUNT (out of credit, quota,
         # billing): the request is fine and another member / provider can
         # answer it. Anthropic, for one, answers 400 when credit runs out.
@@ -1343,6 +1353,41 @@ class OllamaProxy:
             )
             return True
         return False
+
+    async def _flow_next_member(
+        self,
+        original_group: Optional[str],
+        current_data: Optional[Dict[str, Any]],
+        status_code: int,
+        failed_base_url: Optional[str],
+    ) -> Tuple[Optional[str], bool]:
+        """Ask the group's flow who is next after a failure.
+
+        Returns ``(model, decided)``. ``decided`` is False when the request is
+        not the flow's to fail over (the group has no flow, or the request was
+        not picked through it): the caller then uses the group's ordinary
+        fallback. When it is True the flow's answer is final — ``model`` is
+        the member to try, or None when the flow gives up, in which case no
+        other member is tried either.
+        """
+        flow = model_group_manager.get_flow(original_group)
+        if flow is None or not isinstance(current_data, dict):
+            return None, False
+        failed_node_id = None
+        if failed_base_url:
+            try:
+                failed_node_id = await self._resolve_node_id_by_url(failed_base_url)
+            except Exception:  # noqa: BLE001 — node-scoped edges then simply do not match
+                failed_node_id = None
+        step = await flow_routing.next_step(
+            original_group, flow, current_data, status_code,
+            failed_node_id if isinstance(failed_node_id, int) else None, model_group_manager,
+        )
+        if not step.handled:
+            return None, False
+        if step.model and step.delay_sec > 0:
+            await asyncio.sleep(min(step.delay_sec, FLOW_MAX_RETRY_DELAY_SEC))
+        return step.model, True
 
     async def _apply_model_group_fallback(
         self,
@@ -1362,8 +1407,14 @@ class OllamaProxy:
         status_code: int,
         attempt: int,
         needs_vision: bool = False,
+        failed_base_url: Optional[str] = None,
     ) -> Optional[Tuple[Dict[str, Any], str, Optional[str], Optional[Dict[str, Any]], str, Optional[List[int]]]]:
-        """Try the next model group member. Returns updated routing state or None."""
+        """Try the next model group member. Returns updated routing state or None.
+
+        For a request that was picked through the group's flow, the flow
+        decides who is next (see ``_flow_next_member``); otherwise the group's
+        fallback order does.
+        """
         if not _group_fallback_ok_ctx.get():
             if original_group:
                 logger.info(
@@ -1374,23 +1425,35 @@ class OllamaProxy:
         if not self._should_model_group_failover(status_code, original_group, attempt):
             return None
 
-        fallback_model = None
-        if status_code == 413:
-            fallback_model = self._get_413_fallback_model(original_group, failed_for_group)
-            if fallback_model and fallback_model not in tried_models:
+        fallback_model, flow_decided = await self._flow_next_member(
+            original_group, current_data, status_code, failed_base_url,
+        )
+        if flow_decided:
+            # The flow's answer is final. It may name the member that just
+            # failed (a retry), so the tried-models guard does not apply.
+            if not fallback_model:
                 logger.warning(
-                    f"[FAILOVER-413] Using 413-specific fallback: {fallback_model}"
+                    f"[FAILOVER] Flow of group '{original_group}' has nowhere left to go "
+                    f"after {failed_for_group} ({status_code})"
                 )
+                return None
+        else:
+            if status_code == 413:
+                fallback_model = self._get_413_fallback_model(original_group, failed_for_group)
+                if fallback_model and fallback_model not in tried_models:
+                    logger.warning(
+                        f"[FAILOVER-413] Using 413-specific fallback: {fallback_model}"
+                    )
 
-        if not fallback_model:
-            fallback_model = self._get_fallback_model(original_group, failed_for_group, tried_models, needs_vision)
+            if not fallback_model:
+                fallback_model = self._get_fallback_model(original_group, failed_for_group, tried_models, needs_vision)
 
-        if not fallback_model or fallback_model in tried_models:
-            logger.warning(
-                f"[FAILOVER] No remaining members in group '{original_group}' "
-                f"(failed={failed_for_group}, tried={sorted(tried_models)})"
-            )
-            return None
+            if not fallback_model or fallback_model in tried_models:
+                logger.warning(
+                    f"[FAILOVER] No remaining members in group '{original_group}' "
+                    f"(failed={failed_for_group}, tried={sorted(tried_models)})"
+                )
+                return None
 
         if status_code != 413:
             logger.warning(
@@ -3030,6 +3093,10 @@ class OllamaProxy:
         if data:
             # Store original model name before resolution
             original_model = data.get('model') or data.get('name')
+            # A flow's rules may look at who is asking. Keys that start with
+            # "_" stay inside the gateway (_strip_internal_for_wire).
+            if isinstance(data, dict):
+                data = {**data, flow_routing.AUTH_KEY: {"username": username}}
             data = await self._resolve_model_groups(data)
 
             if original_model:
@@ -3466,7 +3533,9 @@ class OllamaProxy:
                     specialized = await self._try_specialized_node_proxy(
                         node_type=current_node_type,
                         base_url=current_base_url,
-                        data=current_data,
+                        # The provider-specific proxies build their own request from
+                        # this body: the gateway's own keys must not be in it.
+                        data=_strip_internal_for_wire(current_data),
                         stream=True,
                         endpoint=endpoint,
                         model_name=current_model,
@@ -3542,6 +3611,7 @@ class OllamaProxy:
                     failed_for_group = rsnap.get("model") or rsnap.get("name") or current_model
                     fallback_state = await self._apply_model_group_fallback(
                         original_group=original_group,
+                        failed_base_url=current_base_url,
                         failed_for_group=failed_for_group,
                         tried_models=tried_models,
                         original_data=original_data,
@@ -3682,6 +3752,7 @@ class OllamaProxy:
                         failed_for_group = rsnap.get("model") or rsnap.get("name") or current_model
                         fallback_state = await self._apply_model_group_fallback(
                             original_group=original_group,
+                            failed_base_url=current_base_url,
                             failed_for_group=failed_for_group,
                             tried_models=tried_models,
                             original_data=original_data,
@@ -3862,6 +3933,7 @@ class OllamaProxy:
                             failed_for_group = rsnap.get('model') or rsnap.get('name') or current_model
                             fallback_state = await self._apply_model_group_fallback(
                                 original_group=original_group,
+                                failed_base_url=current_base_url,
                                 failed_for_group=failed_for_group,
                                 tried_models=tried_models,
                                 original_data=original_data,
@@ -4569,11 +4641,17 @@ class OllamaProxy:
                     # === MODEL-LEVEL FALLBACK ===
                     if original_group and attempt < max_failover_retries and _group_fallback_ok_ctx.get():
                         failed_for_group = rsnap.get('model') or rsnap.get('name') or current_model
-                        fallback_model = self._get_fallback_model(
-                            original_group, failed_for_group, tried_models, needs_vision
+                        # A node that cannot be reached counts as a 503 to the
+                        # group's flow, which then decides who is next.
+                        fallback_model, flow_decided = await self._flow_next_member(
+                            original_group, current_data, 503, current_base_url,
                         )
+                        if not flow_decided:
+                            fallback_model = self._get_fallback_model(
+                                original_group, failed_for_group, tried_models, needs_vision
+                            )
 
-                        if fallback_model and fallback_model not in tried_models:
+                        if fallback_model and (flow_decided or fallback_model not in tried_models):
                             logger.warning(f"[FAILOVER] Connection error, trying fallback model: {fallback_model}")
                             tried_models.add(fallback_model)
 
@@ -4770,7 +4848,9 @@ class OllamaProxy:
                 specialized = await self._try_specialized_node_proxy(
                     node_type=current_node_type,
                     base_url=current_base_url,
-                    data=current_data,
+                    # The provider-specific proxies build their own request from
+                    # this body: the gateway's own keys must not be in it.
+                    data=_strip_internal_for_wire(current_data),
                     stream=False,
                     endpoint=endpoint,
                     model_name=current_model,
@@ -4866,6 +4946,7 @@ class OllamaProxy:
                 failed_for_group = rsnap.get("model") or rsnap.get("name") or current_model
                 fallback_state = await self._apply_model_group_fallback(
                     original_group=original_group,
+                    failed_base_url=current_base_url,
                     failed_for_group=failed_for_group,
                     tried_models=tried_models,
                     original_data=data,
@@ -5023,6 +5104,7 @@ class OllamaProxy:
                     failed_for_group = rsnap.get('model') or rsnap.get('name') or current_model
                     fallback_state = await self._apply_model_group_fallback(
                         original_group=original_group,
+                        failed_base_url=current_base_url,
                         failed_for_group=failed_for_group,
                         tried_models=tried_models,
                         original_data=data,
@@ -5193,11 +5275,17 @@ class OllamaProxy:
                 # === MODEL-LEVEL FALLBACK ===
                 if original_group and attempt < max_failover_retries and _group_fallback_ok_ctx.get():
                     failed_for_group = rsnap.get('model') or rsnap.get('name') or current_model
-                    fallback_model = self._get_fallback_model(
-                        original_group, failed_for_group, tried_models, needs_vision
+                    # A node that cannot be reached counts as a 503 to the
+                    # group's flow, which then decides who is next.
+                    fallback_model, flow_decided = await self._flow_next_member(
+                        original_group, current_data, 503, current_base_url,
                     )
+                    if not flow_decided:
+                        fallback_model = self._get_fallback_model(
+                            original_group, failed_for_group, tried_models, needs_vision
+                        )
 
-                    if fallback_model and fallback_model not in tried_models:
+                    if fallback_model and (flow_decided or fallback_model not in tried_models):
                         logger.warning(f"[FAILOVER] Connection error, trying fallback model: {fallback_model}")
                         tried_models.add(fallback_model)
 

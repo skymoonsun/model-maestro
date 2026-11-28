@@ -1,6 +1,6 @@
 """SQLAlchemy database models"""
 
-from sqlalchemy import Column, Integer, String, Text, Boolean, ForeignKey, DateTime, UniqueConstraint, Numeric, BigInteger, Table
+from sqlalchemy import Column, Integer, String, Text, Boolean, ForeignKey, DateTime, UniqueConstraint, Numeric, BigInteger, Table, Float
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -459,6 +459,9 @@ class ModelGroup(Base):
     # skipped for that member meanwhile, instead of being retried per request.
     fail_cache_enabled = Column(Boolean, default=False, nullable=False, server_default='false')
     fail_cache_ttl = Column(Integer, default=600, nullable=False, server_default='600')  # seconds
+    # The graph used by the 'flow' strategy (app/flow_schema.py). May hold an
+    # unfinished flow while the group still uses another strategy.
+    flow_config = Column(JSONB, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
@@ -485,6 +488,8 @@ class ModelGroupMember(Base):
     # If true: this member is chosen first for requests that carry images,
     # before other members that are merely tagged "vision".
     is_vision_source = Column(Boolean, default=False, nullable=False, server_default='false')
+    # Price per million tokens, for a flow's cost-based score router. NULL = unknown.
+    cost_per_1m = Column(Float, nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
 
     # Relationships

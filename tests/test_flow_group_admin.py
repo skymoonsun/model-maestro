@@ -1,0 +1,226 @@
+"""Saving a flow on a model group, and what the gateway keeps in memory of it."""
+
+import pytest
+from fastapi import HTTPException
+from sqlalchemy import select
+
+from app import admin_groups
+from app.config import model_group_manager
+from app.models import ModelGroupCreateRequest, ModelGroupMemberRequest, ModelGroupUpdateRequest
+from app.models_db import (
+    Credential,
+    ModelGroup,
+    ModelGroupMember,
+    OllamaNode,
+    model_group_member_nodes,
+)
+from tests._sqlite_session import open_sqlite_session, session_maker_for
+
+
+@pytest.fixture
+def session(monkeypatch):
+    import app.database as database
+
+    adapter = open_sqlite_session([
+        Credential.__table__, OllamaNode.__table__, ModelGroup.__table__,
+        ModelGroupMember.__table__, model_group_member_nodes,
+    ])
+    maker = session_maker_for(adapter)
+    monkeypatch.setattr(admin_groups, "async_session_maker", maker)
+    monkeypatch.setattr(database, "async_session_maker", maker)
+    monkeypatch.setattr(admin_groups, "_invalidate_public_models_cache", lambda: None)
+    yield adapter
+    model_group_manager.invalidate_cache()
+
+
+async def _group(name="fast", members=("big", "small")):
+    await admin_groups.create_model_group(ModelGroupCreateRequest(name=name), admin="root")
+    ids = []
+    for model in members:
+        added = await admin_groups.add_group_member(
+            name, ModelGroupMemberRequest(model_display_name=model), admin="root")
+        ids.append(added.id)
+    return ids
+
+
+def _flow(big, small):
+    return {
+        "nodes": [
+            {"id": "in", "type": "entry"},
+            {"id": "r", "type": "router", "router": "rule"},
+            {"id": "big", "type": "member", "member_id": big},
+            {"id": "small", "type": "member", "member_id": small},
+        ],
+        "edges": [
+            {"id": "e0", "from": "in", "to": "r", "kind": "route"},
+            {"id": "e1", "from": "r", "to": "big", "kind": "route",
+             "when": {"conditions": [{"field": "input_chars", "op": ">", "value": 4000}]}},
+            {"id": "e2", "from": "r", "to": "small", "kind": "route", "when": {"else": True}},
+            {"id": "s1", "from": "big", "to": "small", "kind": "status", "when": {"codes": ["5xx"]}},
+        ],
+        "default_target": "small",
+    }
+
+
+async def _update(name, **fields):
+    return await admin_groups.update_model_group(name, ModelGroupUpdateRequest(**fields), admin="root")
+
+
+async def _stored_flow(session, name="fast"):
+    return (await session.execute(select(ModelGroup.flow_config).where(ModelGroup.name == name))).scalar_one()
+
+
+# --- saving -------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_valid_flow_is_stored_and_returned(session):
+    big, small = await _group()
+
+    updated = await _update("fast", strategy="flow", flow_config=_flow(big, small))
+
+    assert updated.strategy == "flow"
+    assert updated.flow_config == _flow(big, small)
+    assert await _stored_flow(session) == _flow(big, small)
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_flow_is_refused_with_every_reason(session):
+    big, small = await _group()
+    broken = _flow(big, small)
+    broken["nodes"][2]["member_id"] = 999
+    broken["default_target"] = "nowhere"
+
+    with pytest.raises(HTTPException) as exc:
+        await _update("fast", flow_config=broken)
+
+    assert exc.value.status_code == 422
+    errors = " | ".join(exc.value.detail["flow_config"])
+    assert "unknown member_id 999" in errors and "default_target" in errors
+    assert await _stored_flow(session) is None
+
+
+@pytest.mark.asyncio
+async def test_a_flow_may_only_name_members_of_its_own_group(session):
+    await _group()
+    (other_member,) = await _group("slow", members=("elsewhere",))
+    foreign = {"nodes": [{"id": "in", "type": "entry"},
+                         {"id": "m", "type": "member", "member_id": other_member}],
+               "edges": [{"id": "e0", "from": "in", "to": "m", "kind": "route"}]}
+
+    with pytest.raises(HTTPException) as exc:
+        await _update("fast", flow_config=foreign)
+
+    assert exc.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_the_flow_strategy_needs_a_flow_that_reaches_a_member(session):
+    big, small = await _group()
+    unfinished = _flow(big, small)
+    unfinished["edges"] = [e for e in unfinished["edges"] if e["id"] != "e0"]
+
+    for fields in ({"strategy": "flow"}, {"strategy": "flow", "flow_config": unfinished}):
+        with pytest.raises(HTTPException) as exc:
+            await _update("fast", **fields)
+        assert exc.value.status_code == 422
+        assert "reach" in str(exc.value.detail)
+
+    assert (await _update("fast", description="still round robin")).strategy == "round_robin"
+
+
+@pytest.mark.asyncio
+async def test_an_unfinished_flow_can_be_saved_while_the_group_uses_another_strategy(session):
+    big, small = await _group()
+    unfinished = _flow(big, small)
+    unfinished["edges"] = [e for e in unfinished["edges"] if e["id"] != "e0"]
+
+    updated = await _update("fast", flow_config=unfinished)
+
+    assert updated.strategy == "round_robin"
+    assert updated.flow_config == unfinished
+
+
+@pytest.mark.asyncio
+async def test_a_group_on_the_flow_strategy_cannot_have_its_flow_broken_or_removed(session):
+    big, small = await _group()
+    await _update("fast", strategy="flow", flow_config=_flow(big, small))
+    unfinished = _flow(big, small)
+    unfinished["edges"] = []
+
+    for fields in ({"flow_config": unfinished}, {"flow_config": None}):
+        with pytest.raises(HTTPException) as exc:
+            await _update("fast", **fields)
+        assert exc.value.status_code == 422
+
+    assert await _stored_flow(session) == _flow(big, small)
+
+
+@pytest.mark.asyncio
+async def test_leaving_the_flow_out_of_an_update_keeps_it_and_null_removes_it(session):
+    big, small = await _group()
+    await _update("fast", flow_config=_flow(big, small))
+
+    kept = await _update("fast", description="unrelated edit")
+    removed = await _update("fast", flow_config=None)
+
+    assert kept.flow_config == _flow(big, small)
+    assert removed.flow_config is None
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_member_takes_it_out_of_the_flow(session):
+    big, small = await _group()
+    await _update("fast", flow_config=_flow(big, small))
+
+    await admin_groups.remove_group_member("fast", small, admin="root")
+
+    stored = await _stored_flow(session)
+    assert [n["id"] for n in stored["nodes"]] == ["in", "r", "big"]
+    assert [e["id"] for e in stored["edges"]] == ["e0", "e1"]
+    assert stored["default_target"] is None
+
+
+# --- cost of a member ---------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_member_can_carry_a_cost_for_cost_based_routing(session):
+    await _group(members=())
+    added = await admin_groups.add_group_member(
+        "fast", ModelGroupMemberRequest(model_display_name="big", cost_per_1m=2.5), admin="root")
+
+    untouched = await admin_groups.update_group_member(
+        "fast", added.id, ModelGroupMemberRequest(model_display_name="big", weight=3), admin="root")
+    changed = await admin_groups.update_group_member(
+        "fast", added.id, ModelGroupMemberRequest(model_display_name="big", cost_per_1m=0.4), admin="root")
+
+    assert (added.cost_per_1m, untouched.cost_per_1m, changed.cost_per_1m) == (2.5, 2.5, 0.4)
+
+
+# --- what the gateway keeps in memory ----------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_manager_knows_the_strategy_flow_and_members_of_a_group(session):
+    big, small = await _group()
+    await _update("fast", strategy="flow", flow_config=_flow(big, small))
+
+    assert model_group_manager.get_strategy("fast") == "flow"
+    flow = model_group_manager.get_flow("fast")
+    assert [n.id for n in flow.nodes] == ["in", "r", "big", "small"]
+    assert model_group_manager.member_by_id("fast", small).model_display_name == "small"
+    assert model_group_manager.member_by_id("fast", 999) is None
+
+
+@pytest.mark.asyncio
+async def test_a_group_without_a_usable_flow_has_none(session):
+    big, small = await _group()
+    await _update("fast", flow_config=_flow(big, small))  # saved, but the group is not on flow
+
+    row = (await session.execute(select(ModelGroup).where(ModelGroup.name == "fast"))).scalar_one()
+    row.strategy = "flow"
+    row.flow_config = {"nodes": "not a flow"}
+    await session.commit()
+    await model_group_manager.reload()
+
+    assert model_group_manager.get_strategy("fast") == "flow"
+    assert model_group_manager.get_flow("fast") is None
+    assert model_group_manager.get_flow("missing") is None

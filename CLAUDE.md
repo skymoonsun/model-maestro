@@ -81,6 +81,8 @@ pytest + httpx AsyncClient kullan.
 
 - **System prompt'un iki elemesi vardır: kapsam, sonra koşullar** (`app/services/prompt_conditions.py`, saf ve I/O'suz). `system_prompts.conditions` NULL ise prompt her zaman uygulanır (eski davranış). Koşul tek seviyeli gruplardır (`all`/`any`); kaynaklar `header`, `model`, `mapping`, `group`, `node`, `user`. **İçerik değişikliği sürüm üretir** (`prompt`, `scope_type`, `scope_value`, `description`, `conditions`), `is_active` ve `priority` üretmez; her sürüm `system_prompt_versions`'ta anlık görüntüdür ve en üstteki her zaman canlı haldir. Geri yükleme eski içeriği YENİ sürüm olarak yazar — geçmiş yalnız büyür.
 
+- **`flow` bir grup stratejisidir: üyeyi bir graf seçer** (`model_groups.flow_config`). Üç katman: `app/flow_schema.py` (kaydederken doğrulama, saf), `app/flow_executor.py` (yürüyüş ve hata sonrası karar, saf; yalnız cooldown yardımcıları Redis'e gider), `app/flow_routing.py` (çalışan gateway'e bağlayan yapıştırıcı: isteğin sinyalleri, node metrikleri, cooldown'lar, yönlendirici türüne göre kenar seçimi). İlk seçim `ModelGroupManager.resolve_model_with_metadata`'da yapılır; isteğin akıştaki konumu gövdede `_flow_state` olarak taşınır. Hata sonrası `_flow_next_member` akışa sorar ve **akışın cevabı kesindir**: `GiveUp` ise grubun öncelik sırasına DÜŞÜLMEZ. Akış hiçbir kullanılabilir üyeye varamıyorsa (ilk seçimde) istek düşürülmez, öncelik sırasına dönülür ve `_flow_state` yazılmaz — o istekte yedeklemeyi de klasik sıra yapar.
+
 ### Gotcha'lar & Tuzaklar
 <!-- Bilmeden düşülen hatalar, dikkat edilmesi gerekenler -->
 - "Var mı yok mu" kontrollerinde `select(Model).where(...)` + `scalar_one_or_none()` kullanma — birden fazla satır `MultipleResultsFound` ile 500 üretir. `.limit(1)` ekle (regresyon: `tests/test_user_node_repository.py`).
@@ -131,6 +133,12 @@ pytest + httpx AsyncClient kullan.
 - **Başlık koşulları iki yoldan beslenir**: `/v1` uçlarında upstream'e de giden `client_headers`, native uçlarda (`/api/chat`, `/api/generate`) yalnız koşullar için taşınan `condition_headers` — bunlar ASLA upstream'e gitmez. Çerez ve kimlik başlıkları koşullara hiç verilmez (`_condition_headers`). `claude.py` ve `openclaw.py` başlık geçmez: orada başlık koşulu yalnız `not_exists` olarak tutar.
 - Kaynak yoksa negatif operatörler de (`not_equals`, `not_contains`) FALSE döner; "yok" demek için `not_exists` vardır. Regex istek coroutine'inde senkron çalışır ve istemcinin kontrol ettiği değere uygulanır: aday değer 4096, desen 512 karakterle sınırlıdır — bu sınırları kaldırma.
 
+- **Üç yedekleme yolu da akışa sormalı**: `_apply_model_group_fallback` ve iki döngüdeki satır içi bağlantı hatası blokları (bağlantı hatası akışa 503 olarak verilir). Dördüncü bir yol eklersen `_flow_next_member` çağır; `decided=True` ise `tried_models` korumasını UYGULAMA (akış az önce düşen üyeyi yeniden deneyebilir).
+- **`_` ile başlayan gövde anahtarları gateway'in içinde kalır** (`_auth`, `_flow_state`, `_preferred_node_ids` ...). Genel HTTP yolu `wire_data` kurarken ayıklıyordu; Bedrock/Cursor/Antigravity yoluna gövde ham gidiyordu ve `_auth` ile kullanıcı adı sağlayıcıya sızacaktı — artık oraya da `_strip_internal_for_wire` ile veriliyor. Gövdeyi dışarı veren yeni bir yol eklersen aynısını yap.
+- **İç içe gruplarda akış durumu EN DIŞTAKİ grubundur**: `pick_initial` `_flow_state` varken üzerine yazmaz, `next_step` durumun kendi grubuna ait olduğunu doğrular. İçteki akışlı grup ilk üyesini kendi akışıyla seçer ama yedeklemeyi dıştaki grup yönetir.
+- Akış grubunda yedeklemeye uygun durum kodları = varsayılan küme + status kenarlarının adını andığı kodlar; kodsuz bir kenar her hatayı uygun yapar (`flow_routing.handles_status`). Self-loop'un beklemesi `FLOW_MAX_RETRY_DELAY_SEC` ile sınırlıdır — istek o sırada bekliyor.
+- Node metrikleri yalnız `latency`/`load`/`error_rate` ölçütlü bir `score` yönlendirici varsa, cooldown'lar yalnız `cooldown_sec` tanımlı bir kenar varsa okunur; her akış isteğinde veritabanına/Redis'e gitme.
+
 ### Çözülen Problemler
 <!-- Bug fix'ler ve çözüm yaklaşımları — gelecekte referans için -->
 - 2026-11: Hata ve güvenlik düzeltmeleri paketi — sabit-zamanlı admin karşılaştırması, deaktivasyonda token cache temizliği, node sır maskeleme + eski audit satırları için migration `e9a1c5d7b3f2`, üye-model isteğinde erişim kontrolü, log/istatistik doğruluğu, gzip akış, OAuth token kalıcılığı, Claude akış hataları.
@@ -147,6 +155,8 @@ pytest + httpx AsyncClient kullan.
 - 2026-11: Mapping'siz model metadata'sı (migration `f0a2c4b6d8e7`) — `node_models`'te normalize context length/capabilities, keşifte ve Ollama `/api/show` ile doldurma, yöneticide arama sırası, bilinen aile tablosu, elle ayar ucu ve kilit. Tüm migration zinciri (44 adım) gerçek Postgres 15'te sıfırdan doğrulandı. Eksik bırakılanlar: gruplarda `is_context_source`, "sync capabilities" eyleminin mapping'siz satırları da tazelemesi, katalog arayüzü.
 
 - 2026-11: System prompt koşulları ve sürüm geçmişi (migration `a2c4b6d8e0f9`) — koşul değerlendirici, servis ve proxy bağlantısı, native uçlarda koşul başlıkları, sürüm deposu, geçmiş/tekil sürüm/geri yükleme uçları. Migration var olan her prompt'un içeriğini sürüm 1 olarak kaydeder (ilk düzenleme özgün metni kaybettirmesin). Gerçek Postgres 15'te doğrulandı. Arayüzü yok: koşullar ve geçmiş şimdilik yalnız API'den.
+
+- 2026-11: Akış (flow) tabanlı yönlendirme (migration `b4d6f8a0c2e1`) — şema ve doğrulama, yürütücü, `rule` / `score` / `weighted` / `canary` / `round_robin` yönlendiriciler, status kenarlarıyla yedekleme (yeniden deneme, bekleme, cooldown, varsayılan hedef), grup admin API'si, üyede `cost_per_1m`. Gerçek Postgres 15'te doğrulandı. Henüz yok: içerik ve semantik yönlendirici düğümleri (sınıflandırıcı çağrısı gerektirir), yönlendirme izi ve simülasyon ucu, `auto` stratejisi, grafik editörü (akış şimdilik yalnız API'den JSON olarak girilir).
 
 ### Performans Notları
 <!-- Bottleneck'ler, optimizasyon fırsatları, benchmark'lar -->

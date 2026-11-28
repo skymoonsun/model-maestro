@@ -1,0 +1,313 @@
+"""Routing a group request through the group's flow.
+
+The glue between the pure flow engine (``app.flow_executor``) and the running
+gateway: it gathers what the engine needs (the request's signals, node
+metrics, cooldowns), turns a router's kind into an edge choice, and keeps the
+position of a request in the flow so that a failure can continue from there.
+
+That position travels in the request body under ``_flow_state`` (keys that
+start with ``_`` never reach a node):
+
+    {"group", "member_node_id", "self_attempts": {edge id: n},
+     "visited": [member node ids], "hops", "default_used"}
+
+When a group is nested in another, the OUTERMOST group that picked through a
+flow owns the state: its flow governs failover for the whole request.
+"""
+
+import itertools
+import logging
+import random
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from app.flow_executor import (
+    GiveUp,
+    GoTo,
+    MarkCooldown,
+    RetrySelf,
+    UseDefault,
+    eval_conditions,
+    expand_codes,
+    get_cooled_pairs,
+    next_after_status,
+    set_cooldown,
+    walk_routes,
+)
+from app.flow_schema import FlowConfigModel, FlowEdgeModel, FlowNodeModel
+from app.routing_context import RoutingContext, build_routing_context
+
+logger = logging.getLogger(__name__)
+
+STATE_KEY = "_flow_state"
+AUTH_KEY = "_auth"
+
+_NODE_METRICS = {"latency": "avg_response_time_ms", "load": "active_requests", "error_rate": "error_rate"}
+
+# Position of every round-robin router, per (group, router node).
+_round_robin: Dict[Tuple[str, str], "itertools.count[int]"] = {}
+
+
+@dataclass(frozen=True)
+class FlowStep:
+    """What the flow says after a failure.
+
+    ``handled`` is False when the request is not the flow's to fail over (it
+    was not picked through this group's flow); the caller then uses the
+    group's ordinary fallback. When it is True, ``model`` is the member to try
+    next — after ``delay_sec`` — or None when the flow gives up.
+    """
+    handled: bool
+    model: Optional[str] = None
+    delay_sec: float = 0.0
+
+
+async def _node_signals() -> Tuple[Dict[int, Dict[str, Any]], Dict[int, str]]:
+    """Current load and health of every node; empty when they cannot be read."""
+    try:
+        from app.database import async_session_maker
+        from app.repositories.node_repository import NodeLoadMetricRepository, NodeRepository
+
+        async with async_session_maker() as session:
+            loads = await NodeLoadMetricRepository(session).get_all_loads()
+            nodes = await NodeRepository(session).list_active()
+        return loads, {node.id: node.health_status for node in nodes}
+    except Exception as exc:  # noqa: BLE001 — a score router then sees every member as equal
+        logger.warning(f"[Flow] node metrics unavailable: {exc}")
+        return {}, {}
+
+
+def _needs_node_signals(flow: FlowConfigModel) -> bool:
+    return any(n.type == "router" and n.router == "score" and n.score_metric in _NODE_METRICS for n in flow.nodes)
+
+
+def _has_cooldowns(flow: FlowConfigModel) -> bool:
+    return any(e.action is not None and e.action.cooldown_sec > 0 for e in flow.edges)
+
+
+def _has_vision(request_data: Dict[str, Any]) -> bool:
+    for message in request_data.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        if message.get("images"):
+            return True
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(part, dict) and part.get("type") in ("image_url", "image") for part in content
+        ):
+            return True
+    return False
+
+
+async def _context(flow: FlowConfigModel, request_data: Dict[str, Any], model_requested: str) -> RoutingContext:
+    loads, health = await _node_signals() if _needs_node_signals(flow) else ({}, {})
+    auth = request_data.get(AUTH_KEY) if isinstance(request_data.get(AUTH_KEY), dict) else {}
+    return build_routing_context(
+        request_data=request_data,
+        model_requested=model_requested,
+        username=auth.get("username"),
+        has_vision=_has_vision(request_data),
+        node_loads=loads,
+        node_health=health,
+    )
+
+
+def _member_nodes(flow: FlowConfigModel) -> List[FlowNodeModel]:
+    return [n for n in flow.nodes if n.type == "member" and n.member_id is not None]
+
+
+async def _unusable(
+    group: str, flow: FlowConfigModel, manager: Any
+) -> Tuple[Set[str], Set[Tuple[int, Optional[int]]], Dict[int, List[int]]]:
+    """Member nodes that cannot take a request now, with the cooldown facts behind it.
+
+    A member is unusable when it is not an active member of the group, when
+    it is cooling as a whole, or when every node it is tied to is cooling.
+    """
+    preferred: Dict[int, List[int]] = {}
+    inactive: Set[str] = set()
+    for node in _member_nodes(flow):
+        member = manager.member_by_id(group, node.member_id)
+        if member is None:
+            inactive.add(node.id)
+            continue
+        preferred[node.member_id] = list(manager.preferred_node_ids_for_member(member) or [])
+
+    cooled: Set[Tuple[int, Optional[int]]] = set()
+    if _has_cooldowns(flow):
+        pairs = [(member_id, None) for member_id in preferred]
+        pairs += [(member_id, node_id) for member_id, nodes in preferred.items() for node_id in nodes]
+        cooled = await get_cooled_pairs(group, pairs)
+
+    skip = set(inactive)
+    for node in _member_nodes(flow):
+        nodes = preferred.get(node.member_id) or []
+        if (node.member_id, None) in cooled or (nodes and all((node.member_id, n) in cooled for n in nodes)):
+            skip.add(node.id)
+    return skip, cooled, preferred
+
+
+def _chooser(group: str, flow: FlowConfigModel, ctx: RoutingContext, manager: Any):
+    """How each kind of router picks among its outgoing edges."""
+    by_id = {n.id: n for n in flow.nodes}
+
+    def metric(edge: FlowEdgeModel, name: str) -> float:
+        target = by_id.get(edge.to)
+        member = manager.member_by_id(group, target.member_id) if target is not None else None
+        if member is None:
+            return float("inf")
+        if name == "cost":
+            cost = getattr(member, "cost_per_1m", None)
+            return float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else float("inf")
+        # A member is as good as its best node.
+        values = [
+            getattr(ctx.node_snapshot[node_id], _NODE_METRICS[name])
+            for node_id in (manager.preferred_node_ids_for_member(member) or [])
+            if node_id in ctx.node_snapshot
+        ]
+        return float(min(values)) if values else float("inf")
+
+    def choose(router: FlowNodeModel, edges: List[FlowEdgeModel]) -> Optional[FlowEdgeModel]:
+        kind = router.router
+        if kind == "rule":
+            for edge in edges:
+                if edge.when and edge.when.conditions and eval_conditions(edge.when.conditions, ctx):
+                    return edge
+            return next((e for e in edges if e.when and e.when.else_), None)
+        if kind == "score":
+            return min(edges, key=lambda e: metric(e, router.score_metric or "cost"))
+        if kind in ("weighted", "canary"):
+            weights = [max((e.when.weight or 0) if e.when else 0, 0) for e in edges]
+            if sum(weights) <= 0:
+                return None  # only weightless edges are left: they are never taken
+            return random.choices(edges, weights=weights, k=1)[0]
+        if kind == "round_robin":
+            turn = next(_round_robin.setdefault((group, router.id), itertools.count()))
+            return edges[turn % len(edges)]
+        return edges[0]
+
+    return choose
+
+
+async def pick_initial(
+    group: str, flow: FlowConfigModel, request_data: Optional[Dict[str, Any]], manager: Any
+) -> Optional[Any]:
+    """The member the flow sends this request to, or None when it leads to no usable member.
+
+    On success the position is recorded in ``request_data`` for failover —
+    unless an outer group already recorded its own.
+    """
+    request_data = request_data if isinstance(request_data, dict) else {}
+    try:
+        ctx = await _context(flow, request_data, group)
+        skip, _, _ = await _unusable(group, flow, manager)
+        found = walk_routes(flow, _chooser(group, flow, ctx, manager), skip_member_node_ids=skip)
+    except Exception as exc:  # noqa: BLE001 — a flow must never fail a request by itself
+        logger.warning(f"[Flow] group '{group}': the flow could not be evaluated: {exc}")
+        return None
+    if found is None:
+        logger.warning(f"[Flow] group '{group}': no usable member can be reached")
+        return None
+
+    node, path = found
+    member = manager.member_by_id(group, node.member_id)
+    if STATE_KEY not in request_data:
+        request_data[STATE_KEY] = {
+            "group": group, "member_node_id": node.id, "self_attempts": {},
+            "visited": [node.id], "hops": len(path), "default_used": False,
+        }
+    logger.info(f"[Flow] group '{group}': {' -> '.join(path)} ({member.model_display_name})")
+    return member
+
+
+async def next_step(
+    group: str,
+    flow: FlowConfigModel,
+    request_data: Dict[str, Any],
+    status: int,
+    failed_node_id: Optional[int],
+    manager: Any,
+) -> FlowStep:
+    """Where the request goes after the member it is on failed with ``status``."""
+    state = request_data.get(STATE_KEY) if isinstance(request_data, dict) else None
+    if not isinstance(state, dict) or state.get("group") != group or not state.get("member_node_id"):
+        return FlowStep(handled=False)
+
+    try:
+        skip, cooled, preferred = await _unusable(group, flow, manager)
+        visited: Set[str] = set(state.get("visited") or [])
+        decisions = next_after_status(
+            flow, state["member_node_id"], status, failed_node_id,
+            self_attempts=state.setdefault("self_attempts", {}),
+            visited_member_node_ids=visited | skip,
+            hops=int(state.get("hops") or 0),
+            default_used=bool(state.get("default_used")),
+            cooled=cooled,
+            member_preferred=preferred,
+        )
+        ctx: Optional[RoutingContext] = None
+        for decision in decisions:
+            if isinstance(decision, MarkCooldown):
+                await set_cooldown(group, decision.member_id, decision.node_id, decision.seconds)
+                continue
+            if isinstance(decision, RetrySelf):
+                state["self_attempts"][decision.edge_id] = decision.attempt
+                state["hops"] = int(state.get("hops") or 0) + 1
+                current = next((n for n in flow.nodes if n.id == state["member_node_id"]), None)
+                member = manager.member_by_id(group, current.member_id) if current is not None else None
+                if member is None:
+                    return FlowStep(handled=True)
+                return FlowStep(handled=True, model=member.model_display_name, delay_sec=decision.delay_sec)
+            if isinstance(decision, GiveUp):
+                return FlowStep(handled=True)
+
+            # GoTo a node, or the default target: a member is taken as it is,
+            # a router is walked from there with this request's own signals.
+            if isinstance(decision, UseDefault):
+                state["default_used"] = True
+                target = flow.default_target
+            elif isinstance(decision, GoTo):
+                target = decision.node_id
+            else:
+                continue
+            if ctx is None:
+                ctx = await _context(flow, request_data, group)
+            found = walk_routes(
+                flow, _chooser(group, flow, ctx, manager), start=target,
+                skip_member_node_ids=visited | skip,
+            )
+            if found is None:
+                if isinstance(decision, GoTo) and flow.default_target and not state.get("default_used"):
+                    state["default_used"] = True
+                    found = walk_routes(
+                        flow, _chooser(group, flow, ctx, manager), start=flow.default_target,
+                        skip_member_node_ids=visited | skip,
+                    )
+                if found is None:
+                    return FlowStep(handled=True)
+            node, path = found
+            member = manager.member_by_id(group, node.member_id)
+            state["member_node_id"] = node.id
+            state["visited"] = list(state.get("visited") or []) + [node.id]
+            state["hops"] = int(state.get("hops") or 0) + len(path)
+            return FlowStep(handled=True, model=member.model_display_name)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[Flow] group '{group}': failover could not be evaluated: {exc}")
+    return FlowStep(handled=True)
+
+
+def handles_status(flow: Optional[FlowConfigModel], status: int) -> bool:
+    """Does the flow have a status edge that answers to this status?
+
+    An edge without codes answers to every failure. This is what makes a
+    status that is not failover-eligible by default eligible for a flow group.
+    """
+    if flow is None:
+        return False
+    for edge in flow.edges:
+        if edge.kind != "status":
+            continue
+        codes = edge.when.codes if edge.when else None
+        if not codes or status in expand_codes(codes):
+            return True
+    return False

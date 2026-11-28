@@ -197,6 +197,7 @@ class ModelGroupRepository:
         is_active: bool = True,
         preferred_node_ids: Optional[List[int]] = None,
         is_vision_source: bool = False,
+        cost_per_1m: Optional[float] = None,
     ) -> Optional[ModelGroupMember]:
         """Add a member to a group"""
         group = await self.get_group_by_name(group_name)
@@ -213,6 +214,7 @@ class ModelGroupRepository:
             is_fallback_413=is_fallback_413,
             is_metadata_source=is_metadata_source,
             is_vision_source=is_vision_source,
+            cost_per_1m=cost_per_1m,
             is_active=is_active,
         )
         self.session.add(member)
