@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     # Embedding model of a semantic router that names none itself.
     routing_embed_model: str = "nomic-embed-text"
 
+    # Cost tracking (app/pricing.py). Prices can be read from a public catalog:
+    # on demand (POST /admin/costs/prices/sync) or, when the interval is set,
+    # on a schedule. 0 = the gateway never contacts the catalog by itself.
+    price_catalog_url: str = "https://models.dev/api.json"
+    price_catalog_sync_hours: int = 0
+
     class Config:
         env_file = ".env"
         case_sensitive = False

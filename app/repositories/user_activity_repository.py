@@ -5,7 +5,7 @@ from sqlalchemy import select, func, and_, text, insert
 from typing import List, Optional, Tuple, Dict, Any
 from datetime import datetime, timedelta
 
-from app.models_db import UserActivityLog, User
+from app.models_db import OllamaNode, UserActivityLog, User
 
 
 class UserActivityRepository:
@@ -181,7 +181,11 @@ class UserActivityRepository:
         if user_id is not None:
             conditions.append(UserActivityLog.user_id == user_id)
         if model_name is not None:
-            conditions.append(UserActivityLog.model_name.ilike(f"%{model_name}%"))
+            # A request is found by the member that served it or the group it was addressed to.
+            conditions.append(
+                UserActivityLog.model_name.ilike(f"%{model_name}%")
+                | UserActivityLog.model_group.ilike(f"%{model_name}%")
+            )
         if status_code is not None:
             conditions.append(UserActivityLog.status_code == status_code)
         if status_category is not None:
@@ -217,8 +221,9 @@ class UserActivityRepository:
 
         # Fetch paginated results with user join for username
         stmt = (
-            select(UserActivityLog, User.username)
+            select(UserActivityLog, User.username, OllamaNode.name)
             .join(User, UserActivityLog.user_id == User.id, isouter=True)
+            .join(OllamaNode, UserActivityLog.node_id == OllamaNode.id, isouter=True)
             .where(where_clause)
             .order_by(UserActivityLog.created_at.desc())
             .limit(limit)
@@ -228,11 +233,12 @@ class UserActivityRepository:
         result = await self.session.execute(stmt)
         rows = result.fetchall()
 
-        # Attach username to each log object for convenience
+        # Attach username and node name to each log object for convenience
         logs = []
         for row in rows:
             log = row[0]
             log._username = row[1]
+            log._node_name = row[2]
             logs.append(log)
 
         return logs, total

@@ -45,8 +45,8 @@ def test_tables_that_reference_nodes():
     )
 
     assert referencing == [
-        "model_group_member_nodes", "model_mapping_nodes", "model_routing_rules",
-        "node_load_metrics", "node_models", "user_node_models", "user_nodes",
+        "model_group_member_nodes", "model_mapping_nodes", "model_price_bindings", "model_routing_rules",
+        "node_load_metrics", "node_models", "user_activity_logs", "user_node_models", "user_nodes",
     ]
 
 

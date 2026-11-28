@@ -452,6 +452,12 @@ class DashboardService:
                     "status_code": log.status_code,
                     "duration_ms": log.duration_ms,
                     "error_message": log.error_message,
+                    "model_group": log.model_group,
+                    "node_id": log.node_id,
+                    "node_name": getattr(log, '_node_name', None),
+                    "cached_tokens": log.cached_tokens,
+                    "cost_usd": float(log.cost_usd) if log.cost_usd is not None else None,
+                    "billing_mode": log.billing_mode,
                     "created_at": log.created_at.isoformat() if log.created_at else None
                 })
 

@@ -24,7 +24,9 @@ import json
 
 from app.auth import get_current_user, check_model_access
 from app.proxy import ollama_proxy
-from app.config import get_settings, model_mapper, filter_tools_for_model, get_context_length_for_model
+from app.config import (
+    get_settings, model_mapper, model_group_manager, filter_tools_for_model, get_context_length_for_model,
+)
 from app.redis import RedisManager
 from app.models import (
     OllamaGenerateRequest,
@@ -44,6 +46,7 @@ from app.admin_dashboard import router as admin_dashboard_router
 from app.admin_models import router as admin_models_router
 from app.admin_nodes import router as admin_nodes_router
 from app.admin_credentials import router as admin_credentials_router
+from app.admin_costs import router as admin_costs_router
 from app.admin_groups import router as admin_groups_router
 from app.admin_system_prompts import router as admin_system_prompts_router
 from app.openclaw import router as openclaw_router
@@ -280,6 +283,9 @@ class ErrorOnlyLogMiddleware(BaseHTTPMiddleware):
                     error_message=detail or f"HTTP {status_code}",
                     source=source,
                     url_path=str(request.url.path),
+                    # A request refused before the proxy saw it still belongs to its group.
+                    model_group=model_name if (
+                        isinstance(model_name, str) and model_group_manager.is_group(model_name)) else None,
                 )
             )
         except Exception as e:
@@ -297,6 +303,7 @@ app.include_router(admin_dashboard_router)
 app.include_router(admin_models_router)
 app.include_router(admin_nodes_router)
 app.include_router(admin_credentials_router)
+app.include_router(admin_costs_router)
 app.include_router(admin_groups_router)
 app.include_router(admin_system_prompts_router)
 app.include_router(openclaw_router)

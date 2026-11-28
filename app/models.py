@@ -397,6 +397,12 @@ class RequestLogItem(BaseModel):
     status_code: Optional[int] = None
     duration_ms: Optional[int] = None
     error_message: Optional[str] = None
+    model_group: Optional[str] = None  # the group the request was addressed to
+    node_id: Optional[int] = None  # the node that served it
+    node_name: Optional[str] = None
+    cached_tokens: Optional[int] = None
+    cost_usd: Optional[float] = None  # null = the model has no price
+    billing_mode: Optional[str] = None  # usage | flat | local
     created_at: Optional[str] = None
 
 class RequestLogResponse(BaseModel):

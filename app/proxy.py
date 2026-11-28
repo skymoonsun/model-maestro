@@ -41,7 +41,7 @@ from app.user_manager import user_manager
 from app.auth import get_current_user
 from app.google_proxy import proxy_antigravity_request
 from app.services import attempt_trail
-from app import auto_model, flow_routing, internal_calls, routing_trace
+from app import auto_model, flow_routing, internal_calls, request_facts, routing_trace
 from app.node_credentials import CredentialUnavailable, resolve_node_secrets, routing_node_dict
 from app.ollama_openai_bridge import (
     OpenAIStreamToOllama,
@@ -1320,6 +1320,7 @@ class OllamaProxy:
                 if isinstance(usage, dict) and (
                     usage.get("prompt_tokens") or usage.get("completion_tokens") or usage.get("total_tokens")
                 ):
+                    request_facts.note_usage(usage)
                     return {
                         "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
                         "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
@@ -2917,7 +2918,10 @@ class OllamaProxy:
             duration_ms=duration_ms,
             error_message=error_message,
             source=source,
-            url_path=url_path
+            url_path=url_path,
+            model_group=request_facts.get("group"),
+            served_base_url=request_facts.get("served_base_url"),
+            cached_tokens=request_facts.get("cached_tokens"),
         )
     
     @staticmethod
@@ -2967,6 +2971,8 @@ class OllamaProxy:
         """
         if not base_url:
             return
+        if ok:
+            request_facts.note(served_base_url=base_url)  # for the request's log row
 
         async def _do() -> None:
             try:
@@ -3053,6 +3059,7 @@ class OllamaProxy:
         """
         attempt_trail.start()
         routing_trace.start()
+        request_facts.start()
         started = time.monotonic()
         _group_fallback_ok_ctx.set(True)  # the inner flow narrows it for direct requests
         # Body keys that start with "_" are routing's own state. Whatever is
@@ -3169,6 +3176,8 @@ class OllamaProxy:
                 # request addressed to the group may fall back to other members.
                 original_group = self._find_group_for_model(original_model)
                 _group_fallback_ok_ctx.set(is_group_request)
+                if is_group_request:
+                    request_facts.note(group=original_model)
 
         # Extract model name for node selection and logging
         model_name = None
@@ -4402,6 +4411,7 @@ class OllamaProxy:
                                                 if isinstance(mapped_data, dict) and 'usage' in mapped_data:
                                                     usage_data = mapped_data['usage']
                                                     if isinstance(usage_data, dict):
+                                                        request_facts.note_usage(usage_data)
                                                         prompt_tokens = usage_data.get('prompt_tokens', prompt_tokens)
                                                         completion_tokens = usage_data.get('completion_tokens', completion_tokens)
 
@@ -4930,6 +4940,7 @@ class OllamaProxy:
                     # activity log.
                     if username and current_model:
                         usage = (specialized.get("usage") if isinstance(specialized, dict) else None) or {}
+                        request_facts.note_usage(usage)
                         await self._log_user_activity(
                             username=username,
                             model_name=current_model,
@@ -5264,6 +5275,7 @@ class OllamaProxy:
 
                     if 'usage' in response_data:
                         usage = response_data['usage']
+                        request_facts.note_usage(usage)
                         prompt_tokens = usage.get('prompt_tokens', 0)
                         completion_tokens = usage.get('completion_tokens', 0)
                         total_tokens = usage.get('total_tokens', 0)

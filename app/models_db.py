@@ -151,6 +151,18 @@ class UserActivityLog(Base):
     status_code = Column(Integer, nullable=True)  # HTTP status: 200, 400, 429, 500
     duration_ms = Column(Integer, nullable=True)  # Request duration in milliseconds
     error_message = Column(Text, nullable=True)  # Error message for failed requests
+    # The group the request was addressed to (model_name is the member that served it).
+    model_group = Column(String(255), nullable=True, index=True)
+    # The node that served the request; NULL when none did or it is not known.
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="SET NULL"), nullable=True, index=True)
+    # Cost (app/pricing.py), written by the background log writer. cost_usd is
+    # NULL when the model has no price; the two prices are the ones applied,
+    # kept so that a later price change does not rewrite history.
+    cached_tokens = Column(Integer, nullable=True)  # prompt tokens the provider read from its cache
+    cost_usd = Column(Numeric(16, 8), nullable=True)
+    price_input_per_1m = Column(Numeric(14, 6), nullable=True)
+    price_output_per_1m = Column(Numeric(14, 6), nullable=True)
+    billing_mode = Column(String(16), nullable=True)  # usage | flat | local
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     
     # Relationships
@@ -158,6 +170,44 @@ class UserActivityLog(Base):
     
     def __repr__(self):
         return f"<UserActivityLog(user_id={self.user_id}, model='{self.model_name}', tokens={self.total_tokens})>"
+
+
+class ModelPrice(Base):
+    """What a model costs at a provider, in USD per one million tokens (app/pricing.py)."""
+    __tablename__ = "model_prices"
+    __table_args__ = (
+        UniqueConstraint("provider_key", "model_key", name="uq_model_prices_provider_model"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    # "" = a price an admin entered for the model wherever it is served.
+    provider_key = Column(String(100), nullable=False, default="", server_default="")
+    model_key = Column(String(255), nullable=False, index=True)  # lower-cased model name
+    display_name = Column(String(255), nullable=True)
+    input_per_1m = Column(Numeric(14, 6), nullable=True)
+    output_per_1m = Column(Numeric(14, 6), nullable=True)
+    cache_read_per_1m = Column(Numeric(14, 6), nullable=True)
+    cache_write_per_1m = Column(Numeric(14, 6), nullable=True)
+    billing_mode = Column(String(16), nullable=False, default="usage", server_default="usage")  # usage | flat | local
+    # "manual" = entered by an admin; anything else names the catalog it came
+    # from. A catalog sync never overwrites a manual row.
+    source = Column(String(32), nullable=False, default="manual", server_default="manual")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+
+class ModelPriceBinding(Base):
+    """An admin's decision that a model on a node is charged at a given price."""
+    __tablename__ = "model_price_bindings"
+    __table_args__ = (
+        UniqueConstraint("node_id", "model_name", name="uq_model_price_bindings_node_model"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
+    model_name = Column(String(255), nullable=False)  # lower-cased, as it is logged
+    price_id = Column(Integer, ForeignKey("model_prices.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 class UserLimit(Base):
     """User request and token limits"""

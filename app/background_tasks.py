@@ -39,7 +39,10 @@ async def queue_activity_log_async(
     duration_ms: Optional[int] = None,
     error_message: Optional[str] = None,
     source: Optional[str] = None,
-    url_path: Optional[str] = None
+    url_path: Optional[str] = None,
+    model_group: Optional[str] = None,
+    served_base_url: Optional[str] = None,
+    cached_tokens: Optional[int] = None,
 ):
     """
     Add activity log to Redis queue for background processing
@@ -56,6 +59,9 @@ async def queue_activity_log_async(
         error_message: Error message for failed requests
         source: Request source/client identifier (Cursor, Claude, etc.)
         url_path: Full request URL path
+        model_group: The group the request was addressed to, if it was
+        served_base_url: Address of the node that served it (the writer turns it into a node id)
+        cached_tokens: Prompt tokens the provider read from its cache
     """
     try:
         if not redis_manager._connected or not redis_manager.redis_client:
@@ -75,6 +81,9 @@ async def queue_activity_log_async(
             "error_message": error_message,
             "source": source,
             "url_path": url_path,
+            "model_group": model_group,
+            "served_base_url": served_base_url,
+            "cached_tokens": cached_tokens,
             "timestamp": datetime.utcnow().isoformat()
         }
         
@@ -189,11 +198,17 @@ async def process_batch(batch: List[Dict[str, Any]]):
                     "status_code": log.get('status_code'),
                     "duration_ms": log.get('duration_ms'),
                     "error_message": log.get('error_message'),
+                    "model_group": log.get('model_group'),
                 })
 
                 # Aggregate tokens per user for a single cache update per user
                 if user_id:
                     tokens_per_user[username] = tokens_per_user.get(username, 0) + (log.get('total_tokens', 0) or 0)
+
+            # 2.5 What each request cost (node, price, cost columns).
+            from app.services.cost_service import price_log_rows
+
+            await price_log_rows(session, logs_to_insert, batch)
 
             # 3. Bulk insert all activity logs (single INSERT)
             if logs_to_insert:
@@ -699,6 +714,30 @@ async def model_keep_warm_task():
     logger.info("[WARMUP] Model keep-warm task stopped")
 
 
+async def price_catalog_sync_task():
+    """Read the public price catalog on a schedule, when ``PRICE_CATALOG_SYNC_HOURS`` is set.
+
+    Off by default: the gateway does not contact the catalog unless told to.
+    """
+    from app.config import get_settings
+
+    hours = get_settings().price_catalog_sync_hours
+    if not hours or hours <= 0:
+        return
+    from app.services.cost_service import sync_catalog
+
+    while not NODE_TASK_SHUTDOWN_EVENT.is_set():
+        try:
+            counts = await sync_catalog()
+            logger.info(f"[Costs] price catalog synced: {counts}")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Costs] price catalog sync failed: {e}")
+        try:
+            await asyncio.wait_for(NODE_TASK_SHUTDOWN_EVENT.wait(), timeout=hours * 3600)
+        except asyncio.TimeoutError:
+            continue
+
+
 async def start_background_tasks():
     """Start all background task processors"""
     # Start activity log processor
@@ -715,6 +754,9 @@ async def start_background_tasks():
 
     # Start model warmup task
     asyncio.create_task(model_warmup_task())
+
+    # Price catalog: only when an interval is configured (off by default)
+    asyncio.create_task(price_catalog_sync_task())
 
     logger.info("All background tasks started")
 
