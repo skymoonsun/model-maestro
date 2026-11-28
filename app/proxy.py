@@ -40,6 +40,7 @@ from app.user_manager import user_manager
 from app.auth import get_current_user
 from app.google_proxy import proxy_antigravity_request
 from app.services import attempt_trail
+from app.node_credentials import CredentialUnavailable, resolve_node_secrets, routing_node_dict
 from app.upstream_urls import (
     base_url_from_request_url,
     compose_upstream_url as _compose_upstream_url,
@@ -1519,9 +1520,21 @@ class OllamaProxy:
         if endpoint not in self._CHAT_COMPLETION_ENDPOINTS or not isinstance(data, dict):
             return None
 
+        if node_type not in ("antigravity", "bedrock", "cursor"):
+            return None
+
+        # Secrets come from the node's vault credential, or from its own row.
+        node = await self._get_active_node_by_base_url(base_url)
+        secrets = None
+        if node:
+            try:
+                secrets = resolve_node_secrets(node)
+            except CredentialUnavailable as exc:
+                logger.error(f"[LB] node {base_url} cannot be used: {exc}")
+                return None
+
         if node_type == "antigravity":
-            node = await self._get_active_node_by_base_url(base_url)
-            if not node or not node.oauth_tokens:
+            if not node or not secrets.oauth_tokens:
                 logger.warning(f"[Antigravity] Missing OAuth on node {base_url}")
                 return None
             display_model = model_name or data.get("model", "unknown")
@@ -1533,8 +1546,8 @@ class OllamaProxy:
                 stream=stream,
                 endpoint=endpoint,
                 base_url=base_url,
-                oauth_tokens=node.oauth_tokens,
-                project_id=node.project_id,
+                oauth_tokens=secrets.oauth_tokens,
+                project_id=secrets.project_id,
                 node_headers=node_headers,
                 model_name=display_model,
                 username=username,
@@ -1544,11 +1557,10 @@ class OllamaProxy:
         if node_type == "bedrock":
             from app.bedrock_proxy import bedrock_credentials_configured, proxy_bedrock_request
 
-            node = await self._get_active_node_by_base_url(base_url)
             if not node or not bedrock_credentials_configured(
-                api_key=node.api_key,
-                secret_key=node.aws_secret_key,
-                region=node.aws_region,
+                api_key=secrets.api_key,
+                secret_key=secrets.aws_secret_access_key,
+                region=secrets.aws_region,
                 bedrock_auth_mode=getattr(node, "bedrock_auth_mode", None),
             ):
                 logger.warning(f"[Bedrock] Missing AWS credentials on node {base_url}")
@@ -1560,10 +1572,10 @@ class OllamaProxy:
                 stream=stream,
                 endpoint=endpoint,
                 base_url=base_url,
-                access_key=node.api_key,
-                secret_key=node.aws_secret_key,
-                region=node.aws_region,
-                session_token=node.aws_session_token,
+                access_key=secrets.api_key,
+                secret_key=secrets.aws_secret_access_key,
+                region=secrets.aws_region,
+                session_token=secrets.aws_session_token,
                 model_name=model_name or data.get("model", "unknown"),
                 username=username,
                 bedrock_auth_mode=getattr(node, "bedrock_auth_mode", None),
@@ -1572,8 +1584,7 @@ class OllamaProxy:
         if node_type == "cursor":
             from app.cursor_proxy import cursor_credentials_configured, proxy_cursor_request
 
-            node = await self._get_active_node_by_base_url(base_url)
-            if not node or not cursor_credentials_configured(node.api_key):
+            if not node or not cursor_credentials_configured(secrets.api_key):
                 logger.warning(f"[Cursor] Missing or invalid API key on node {base_url}")
                 return None
             logger.info(f"[Cursor] Routing request to Cursor AI for model={model_name}")
@@ -1582,7 +1593,7 @@ class OllamaProxy:
                 stream=stream,
                 endpoint=endpoint,
                 base_url=base_url,
-                api_key=node.api_key,
+                api_key=secrets.api_key,
                 model_name=model_name or data.get("model", "unknown"),
                 username=username,
                 node_id=getattr(node, "id", None),
@@ -1646,20 +1657,13 @@ class OllamaProxy:
 
     @staticmethod
     def _node_dict_from_orm(node: Any) -> Dict[str, Any]:
-        """Build load-balancer node dict from ``OllamaNode`` ORM row."""
+        """Build load-balancer node dict from ``OllamaNode`` ORM row.
+
+        Secrets are resolved through the vault bridge; raises
+        ``CredentialUnavailable`` when the node's credential cannot be used.
+        """
         return {
-            "node_id": node.id,
-            "node_name": node.name,
-            "base_url": node.base_url,
-            "api_key": node.api_key,
-            "node_type": node.node_type,
-            "priority": node.priority,
-            "weight": node.weight,
-            "health_status": node.health_status,
-            "headers": node.headers,
-            "oauth_tokens": node.oauth_tokens,
-            "project_id": node.project_id,
-            "scoped_models": node.scoped_models,
+            **routing_node_dict(node),
             "auto_cookie_refresh": getattr(node, "auto_cookie_refresh", False),
         }
 
@@ -1677,7 +1681,10 @@ class OllamaProxy:
                 for nid in dict.fromkeys(node_ids):
                     node = await node_repo.get_by_id(nid)
                     if node and node.is_active:
-                        out.append(self._node_dict_from_orm(node))
+                        try:
+                            out.append(self._node_dict_from_orm(node))
+                        except CredentialUnavailable as exc:
+                            logger.error(f"[LB] node {node.id} ({node.name}) skipped: {exc}")
                 return out
         except Exception as e:
             logger.warning(f"[LB] Error loading nodes by id {node_ids}: {e}")

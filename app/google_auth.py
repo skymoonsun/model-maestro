@@ -425,12 +425,14 @@ async def ensure_fresh_token(oauth_tokens: Dict[str, Any], client_id: str = "", 
 
 
 async def _persist_refreshed_tokens(refresh_token: str, tokens: Dict[str, Any]) -> None:
-    """Write refreshed tokens back to the Antigravity node that stores them.
+    """Write refreshed tokens back to wherever they are stored.
 
-    The node is found by its ``refresh_token`` rather than by id:
-    ``ensure_fresh_token`` is called from proxy, health-check and discovery
-    paths that do not carry the node's identity, and the refresh token already
-    identifies the Google account uniquely.
+    That is a vault credential (encrypted) when the Antigravity node uses
+    one, otherwise the node's own row. The owner is found by its
+    ``refresh_token`` rather than by id: ``ensure_fresh_token`` is called from
+    proxy, health-check and discovery paths that do not carry the node's
+    identity, and the refresh token already identifies the Google account
+    uniquely.
 
     Never raises: persistence is an optimisation and must not fail a request.
 
@@ -443,10 +445,26 @@ async def _persist_refreshed_tokens(refresh_token: str, tokens: Dict[str, Any]) 
     try:
         from sqlalchemy import select
 
+        from app.crypto import SecretDecryptionError, decrypt_secret, encrypt_secret
         from app.database import async_session_maker
-        from app.models_db import OllamaNode
+        from app.models_db import Credential, OllamaNode
 
         async with async_session_maker() as session:
+            credentials = (await session.execute(
+                select(Credential).where(Credential.service_key == "antigravity")
+            )).scalars().all()
+            for credential in credentials:
+                try:
+                    secret = decrypt_secret(credential.secret_encrypted)
+                except SecretDecryptionError:
+                    continue
+                if (secret.get("oauth_tokens") or {}).get("refresh_token") != refresh_token:
+                    continue
+                secret["oauth_tokens"] = dict(tokens)
+                credential.secret_encrypted = encrypt_secret(secret)
+                await session.commit()
+                return
+
             nodes = (await session.execute(
                 select(OllamaNode).where(OllamaNode.node_type == "antigravity")
             )).scalars().all()

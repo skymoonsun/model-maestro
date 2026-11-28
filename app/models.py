@@ -532,6 +532,8 @@ class OllamaNodeCreate(BaseModel):
     bedrock_auth_mode: Optional[str] = None  # 'iam' | 'api_key'
     scoped_models: Optional[bool] = False
     auto_cookie_refresh: Optional[bool] = False
+    service_key: Optional[str] = None  # AI-service catalog key (app/ai_services.py)
+    credential_id: Optional[int] = None  # Vault credential; on update 0 detaches it
 
 
 class OllamaNodeUpdate(BaseModel):
@@ -556,6 +558,49 @@ class OllamaNodeUpdate(BaseModel):
     bedrock_auth_mode: Optional[str] = None
     scoped_models: Optional[bool] = False
     auto_cookie_refresh: Optional[bool] = False
+    service_key: Optional[str] = None  # AI-service catalog key (app/ai_services.py)
+    credential_id: Optional[int] = None  # Vault credential; on update 0 detaches it
+
+
+class CredentialCreate(BaseModel):
+    """Create a reusable provider credential."""
+    name: str
+    slug: str
+    description: Optional[str] = None
+    service_key: str
+    secret: Dict[str, str] = Field(default_factory=dict)
+
+
+class CredentialUpdate(BaseModel):
+    """Update a credential. ``secret`` is a partial patch: only the given fields change."""
+    name: Optional[str] = None
+    description: Optional[str] = None
+    is_active: Optional[bool] = None
+    secret: Optional[Dict[str, str]] = None
+
+
+class CredentialNodeHealth(BaseModel):
+    """Health of one node that uses a credential, checked after its secret changed."""
+    node_id: int
+    node_name: str
+    health_status: str
+    error: Optional[str] = None
+
+
+class CredentialResponse(BaseModel):
+    """A credential as the admin API shows it. Secret values are never included."""
+    id: int
+    name: str
+    slug: str
+    description: Optional[str] = None
+    service_key: str
+    has_secret_fields: Dict[str, bool]  # field name -> whether a value is stored
+    readable: bool = True  # False when the stored secret cannot be decrypted with the current key
+    is_active: bool
+    node_count: int
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    node_health: Optional[List[CredentialNodeHealth]] = None
 
 
 class OllamaNodeResponse(BaseModel):
@@ -588,6 +633,8 @@ class OllamaNodeResponse(BaseModel):
     bedrock_auth_mode: Optional[str] = None
     scoped_models: bool = False
     auto_cookie_refresh: bool = False
+    service_key: Optional[str] = None
+    credential_id: Optional[int] = None
 
 
 class NodeModelInfo(BaseModel):
@@ -628,6 +675,8 @@ class OllamaNodeDetailResponse(BaseModel):
     bedrock_auth_mode: Optional[str] = None
     scoped_models: bool = False
     auto_cookie_refresh: bool = False
+    service_key: Optional[str] = None
+    credential_id: Optional[int] = None
     model_count: int = 0
     models: List[NodeModelInfo] = []
 

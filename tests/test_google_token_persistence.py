@@ -8,11 +8,14 @@ and the admin UI showed the node as disconnected.
 """
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
 from app import google_auth
+from app.crypto import decrypt_secret, encrypt_secret
+from app.models_db import Credential, OllamaNode
+from tests._sqlite_session import open_sqlite_session, session_maker_for
 
 EXPIRED = {
     "access_token": "ya29.old",
@@ -40,27 +43,24 @@ def google(monkeypatch):
     return refresh
 
 
-class _Session:
-    def __init__(self, nodes):
-        self._nodes = nodes
-        self.commit = AsyncMock()
-
-    async def execute(self, statement):
-        result = MagicMock()
-        result.scalars.return_value.all.return_value = self._nodes
-        return result
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-
-def _use_session(monkeypatch, session):
+@pytest.fixture
+def db(monkeypatch):
+    """A real (in-memory) database behind ``async_session_maker``."""
     import app.database as database
 
-    monkeypatch.setattr(database, "async_session_maker", lambda: session)
+    session = open_sqlite_session([Credential.__table__, OllamaNode.__table__])
+    monkeypatch.setattr(database, "async_session_maker", session_maker_for(session))
+    return session
+
+
+async def _antigravity_node(session, name, oauth_tokens, credential=None):
+    node = OllamaNode(
+        name=name, base_url=f"antigravity://{name}", node_type="antigravity",
+        oauth_tokens=oauth_tokens, credential_id=credential.id if credential else None,
+    )
+    session.add(node)
+    await session.commit()
+    return node
 
 
 @pytest.mark.asyncio
@@ -91,12 +91,10 @@ async def test_valid_token_is_neither_refreshed_nor_persisted(google, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_tokens_are_written_to_the_node_that_owns_the_refresh_token(monkeypatch):
-    owner = SimpleNamespace(id=1, oauth_tokens=dict(EXPIRED))
-    other = SimpleNamespace(id=2, oauth_tokens={**EXPIRED, "refresh_token": "1//refresh-b"})
-    no_oauth = SimpleNamespace(id=3, oauth_tokens=None)
-    session = _Session([no_oauth, other, owner])
-    _use_session(monkeypatch, session)
+async def test_tokens_are_written_to_the_node_that_owns_the_refresh_token(db):
+    no_oauth = await _antigravity_node(db, "none", None)
+    other = await _antigravity_node(db, "other", {**EXPIRED, "refresh_token": "1//refresh-b"})
+    owner = await _antigravity_node(db, "owner", dict(EXPIRED))
     updated = {**EXPIRED, **REFRESHED}
 
     await google_auth._persist_refreshed_tokens("1//refresh-a", updated)
@@ -105,19 +103,47 @@ async def test_tokens_are_written_to_the_node_that_owns_the_refresh_token(monkey
     assert owner.oauth_tokens is not updated  # a copy, not the caller's live dict
     assert other.oauth_tokens["access_token"] == "ya29.old"
     assert no_oauth.oauth_tokens is None
-    session.commit.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_no_matching_node_writes_nothing(monkeypatch):
-    other = SimpleNamespace(id=2, oauth_tokens={**EXPIRED, "refresh_token": "1//refresh-b"})
-    session = _Session([other])
-    _use_session(monkeypatch, session)
+async def test_no_matching_node_writes_nothing(db):
+    other = await _antigravity_node(db, "other", {**EXPIRED, "refresh_token": "1//refresh-b"})
 
     await google_auth._persist_refreshed_tokens("1//refresh-a", {**EXPIRED, **REFRESHED})
 
     assert other.oauth_tokens["access_token"] == "ya29.old"
-    session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tokens_kept_in_a_vault_credential_are_written_back_encrypted(db):
+    credential = Credential(
+        name="Google", slug="google", service_key="antigravity",
+        secret_encrypted=encrypt_secret({"oauth_tokens": dict(EXPIRED), "email": "someone@example.com"}),
+    )
+    db.add(credential)
+    await db.commit()
+    node = await _antigravity_node(db, "vaulted", None, credential)
+    updated = {**EXPIRED, **REFRESHED}
+
+    await google_auth._persist_refreshed_tokens("1//refresh-a", updated)
+
+    stored = decrypt_secret(credential.secret_encrypted)
+    assert stored["oauth_tokens"] == updated
+    assert stored["email"] == "someone@example.com"
+    assert "ya29.new" not in credential.secret_encrypted
+    assert node.oauth_tokens is None
+
+
+@pytest.mark.asyncio
+async def test_credential_that_cannot_be_read_does_not_block_the_node_write(db):
+    db.add(Credential(name="Broken", slug="broken", service_key="antigravity",
+                      secret_encrypted="not-a-token"))
+    await db.commit()
+    owner = await _antigravity_node(db, "owner", dict(EXPIRED))
+
+    await google_auth._persist_refreshed_tokens("1//refresh-a", {**EXPIRED, **REFRESHED})
+
+    assert owner.oauth_tokens["access_token"] == "ya29.new"
 
 
 @pytest.mark.asyncio

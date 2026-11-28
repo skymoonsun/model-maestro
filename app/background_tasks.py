@@ -16,6 +16,7 @@ import json
 import logging
 from datetime import datetime
 from typing import List, Dict, Any, Optional
+from app.node_credentials import CredentialUnavailable, resolve_node_secrets
 from app.redis import redis_manager
 
 logger = logging.getLogger(__name__)
@@ -301,20 +302,10 @@ async def node_health_check_task():
                 async def _check_one(node):
                     node_type = getattr(node, 'node_type', 'ollama')
                     check_timeout = 12.0 if node_type == 'bedrock' else 3.0
-                    is_healthy, error, updated_headers = await node_manager.health_check_node(
-                        node.base_url,
-                        node.api_key,
-                        timeout=check_timeout,
-                        node_type=node_type,
-                        headers=getattr(node, 'headers', None),
-                        oauth_tokens=getattr(node, 'oauth_tokens', None),
-                        project_id=getattr(node, 'project_id', None),
-                        aws_secret_key=getattr(node, 'aws_secret_key', None),
-                        aws_region=getattr(node, 'aws_region', None),
-                        aws_session_token=getattr(node, 'aws_session_token', None),
-                        bedrock_auth_mode=getattr(node, 'bedrock_auth_mode', None),
-                        health_check_url=getattr(node, 'health_check_url', None),
-                        auto_cookie_refresh=getattr(node, 'auto_cookie_refresh', False),
+                    # Resolves the node's vault credential; updated_headers
+                    # is already stripped of the credential's auth headers.
+                    is_healthy, error, updated_headers = await node_manager.health_check_node_row(
+                        node, timeout=check_timeout
                     )
                     return node, is_healthy, error, updated_headers
 
@@ -496,6 +487,14 @@ async def model_warmup_task():
                         logger.info(f"[WARMUP] Node '{node.name}' no longer active, skipping")
                         continue
 
+                    try:
+                        secrets = resolve_node_secrets(fresh)
+                    except CredentialUnavailable as exc:
+                        logger.warning(f"[WARMUP] Node '{node.name}' skipped: {exc}")
+                        continue
+                    warm_base_url = secrets.base_url or fresh.base_url
+                    warm_headers = secrets.headers_for(getattr(fresh, 'headers', None))
+
                     # Warm up models concurrently with a shared client
                     async with httpx.AsyncClient(
                         timeout=httpx.Timeout(30.0, connect=5.0),
@@ -506,8 +505,8 @@ async def model_warmup_task():
                         async def _warmup_with_limit(name: str) -> bool:
                             async with semaphore:
                                 return await _warmup_model_on_node(
-                                    client, node.base_url, node.api_key, name,
-                                    node_headers=getattr(node, 'headers', None)
+                                    client, warm_base_url, secrets.bearer_key, name,
+                                    node_headers=warm_headers
                                 )
 
                         results = await asyncio.gather(

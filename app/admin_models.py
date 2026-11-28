@@ -23,6 +23,7 @@ from fastapi.responses import StreamingResponse
 
 from app.auth import verify_admin
 from app.config import get_settings, model_mapper, format_context_length
+from app.node_credentials import CredentialUnavailable, routing_node_dict, upstream_auth_headers
 from app.upstream_urls import OPENAI_COMPATIBLE_NODE_TYPES, compose_upstream_url, is_openai_compatible
 from app.models import (
     ModelPullRequest,
@@ -838,9 +839,8 @@ async def _fetch_mapping_meta(client: httpx.AsyncClient, mapping: Any, target: D
     """
     base_url = target["base_url"]
     if is_openai_compatible(target["node_type"]):
-        node = target["node"]
-        api_key = node.get('api_key') if node else None
-        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        node = target["node"] or {}
+        headers = upstream_auth_headers(node.get('api_key'), node.get('headers'))
         models_url = compose_upstream_url(base_url, "/v1/models", target["node_type"])
         response = await client.get(models_url, headers=headers, timeout=15)
         response.raise_for_status()
@@ -983,18 +983,25 @@ async def sync_vllm_meta(admin: str = Depends(verify_admin)):
         node_repo = NodeRepository(session)
         model_repo = NodeModelRepository(session)
 
-        # Get all active vLLM nodes
-        vllm_nodes = await node_repo.get_nodes_with_models()
-        vllm_nodes = [n for n in vllm_nodes if is_openai_compatible(n.get('node_type'))]
+        # All OpenAI-compatible nodes, with the secrets they actually use
+        # (a node that points at a vault credential has no key on its row).
+        vllm_nodes = []
+        for node in await node_repo.list_all():
+            if not is_openai_compatible(node.node_type):
+                continue
+            try:
+                routed = routing_node_dict(node)
+            except CredentialUnavailable as exc:
+                failed += 1
+                results.append({"node": node.name, "status": "failed", "error": str(exc)})
+                continue
+            vllm_nodes.append({**routed, "id": node.id, "name": node.name})
 
         async with httpx.AsyncClient(timeout=15) as client:
             for node_info in vllm_nodes:
                 node_id = node_info['id']
                 base_url = node_info['base_url'].rstrip('/')
-                api_key = node_info.get('api_key')
-                headers = {}
-                if api_key:
-                    headers["Authorization"] = f"Bearer {api_key}"
+                headers = upstream_auth_headers(node_info.get('api_key'), node_info.get('headers'))
 
                 try:
                     response = await client.get(

@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     google_client_secret: Optional[str] = None
     google_redirect_uri: str = "http://localhost:3000/admin/oauth/callback"
 
+    # Key material for encrypting stored credentials (app/crypto.py).
+    # Falls back to JWT_SECRET_KEY when unset.
+    credential_encryption_key: Optional[str] = None
+
     class Config:
         env_file = ".env"
         case_sensitive = False

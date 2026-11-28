@@ -328,6 +328,7 @@ audit_logs
 4. **Model Access Control**: Users can only access models explicitly assigned to them (or all models if `has_all_models=true`).
 5. **Rate Limiting**: Per-user daily request and token limits can be configured.
 6. **vLLM Auth Forwarding**: For vLLM nodes, the proxy forwards `Authorization: Bearer <api_key>` headers using the node's stored `api_key`.
+7. **Credential Vault**: A provider key can be stored once in the `credentials` table, encrypted with Fernet (`app/crypto.py`; key from `CREDENTIAL_ENCRYPTION_KEY`, else `JWT_SECRET_KEY`), and attached to nodes through `nodes.credential_id`. `app/node_credentials.py` is the single place that resolves which secrets a node uses — its credential, or the columns on its own row when it has none. Secrets are write-only through `/admin/credentials`, and the node lists cached in Redis have their secret fields encrypted.
 
 ---
 

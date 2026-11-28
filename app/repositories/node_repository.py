@@ -8,6 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models_db import OllamaNode, NodeModel, NodeLoadMetric
+from app.node_credentials import CredentialUnavailable, routing_node_dict
+from app.node_redaction import stored_node_fields
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +41,9 @@ class NodeRepository:
         aws_session_token: Optional[str] = None,
         bedrock_auth_mode: Optional[str] = None,
         scoped_models: bool = False,
-        auto_cookie_refresh: bool = False
+        auto_cookie_refresh: bool = False,
+        service_key: Optional[str] = None,
+        credential_id: Optional[int] = None,
     ) -> OllamaNode:
         """Create a new Ollama node"""
         node = OllamaNode(
@@ -63,6 +67,8 @@ class NodeRepository:
             bedrock_auth_mode=bedrock_auth_mode,
             scoped_models=scoped_models,
             auto_cookie_refresh=auto_cookie_refresh,
+            service_key=service_key,
+            credential_id=credential_id,
             health_status='unknown'
         )
         self.session.add(node)
@@ -145,7 +151,13 @@ class NodeRepository:
         return await self.update(node_id, **update_kwargs)
     
     async def get_nodes_with_models(self) -> List[Dict[str, Any]]:
-        """Get all nodes with their models"""
+        """Get all nodes with their models.
+
+        The rows carry the STORED columns, secrets included (the admin API
+        masks them at its boundary). To call a node, resolve its secrets with
+        ``app.node_credentials`` instead: a node that uses a vault credential
+        has no key on its own row.
+        """
         result = await self.session.execute(
             select(OllamaNode)
             .options(selectinload(OllamaNode.node_models))
@@ -153,46 +165,22 @@ class NodeRepository:
         )
         nodes = result.scalars().all()
         
-        return [
-            {
-                "id": node.id,
-                "name": node.name,
-                "base_url": node.base_url,
-                "api_key": node.api_key,
-                "api_key_set": bool(node.api_key),
-                "priority": node.priority,
-                "weight": node.weight,
-                "is_active": node.is_active,
-                "node_type": node.node_type,
-                "warmup_enabled": node.warmup_enabled,
-                "auto_sync_enabled": node.auto_sync_enabled,
-                "code": node.code,
-                "headers": node.headers,
-                "oauth_tokens": node.oauth_tokens,
-                "project_id": node.project_id,
-                "aws_secret_key": node.aws_secret_key,
-                "aws_region": node.aws_region,
-                "aws_session_token": node.aws_session_token,
-                "bedrock_auth_mode": node.bedrock_auth_mode,
-                "scoped_models": node.scoped_models,
-                "auto_cookie_refresh": node.auto_cookie_refresh if node.auto_cookie_refresh is not None else False,
-                "health_status": node.health_status,
-                "last_health_check": node.last_health_check.isoformat() if node.last_health_check else None,
-                "created_at": node.created_at.isoformat() if node.created_at else None,
-                "updated_at": node.updated_at.isoformat() if node.updated_at else None,
-                "model_count": len(node.node_models),
-                "models": [
-                    {
-                        "model_name": m.model_name,
-                        "model_size": m.model_size,
-                        "model_family": m.model_family,
-                        "is_available": m.is_available
-                    }
-                    for m in node.node_models
-                ]
-            }
-            for node in nodes
-        ]
+        rows: List[Dict[str, Any]] = []
+        for node in nodes:
+            row = stored_node_fields(node)
+            row["api_key_set"] = bool(row["api_key"])
+            row["model_count"] = len(node.node_models)
+            row["models"] = [
+                {
+                    "model_name": m.model_name,
+                    "model_size": m.model_size,
+                    "model_family": m.model_family,
+                    "is_available": m.is_available
+                }
+                for m in node.node_models
+            ]
+            rows.append(row)
+        return rows
 
 
 class NodeModelRepository:
@@ -381,22 +369,12 @@ class NodeModelRepository:
             if node.id in seen_node_ids:
                 continue
             seen_node_ids.add(node.id)
-            nodes_out.append(
-                {
-                    "node_id": node.id,
-                    "node_name": node.name,
-                    "base_url": node.base_url,
-                    "api_key": node.api_key,
-                    "node_type": node.node_type,
-                    "priority": node.priority,
-                    "weight": node.weight,
-                    "health_status": node.health_status,
-                    "headers": node.headers,
-                    "oauth_tokens": node.oauth_tokens,
-                    "project_id": node.project_id,
-                    "scoped_models": node.scoped_models,
-                }
-            )
+            try:
+                nodes_out.append(routing_node_dict(node))
+            except CredentialUnavailable as exc:
+                # One node with a disabled or unreadable credential must not
+                # take the model's other nodes down with it.
+                logger.error(f"[NodeRepo] node {node.id} ({node.name}) skipped: {exc}")
         return nodes_out
     
     async def mark_unavailable(self, node_id: int, model_name: str) -> bool:

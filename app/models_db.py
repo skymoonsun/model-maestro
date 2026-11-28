@@ -283,6 +283,31 @@ class AuditLog(Base):
 # LOAD BALANCING - OLLAMA NODES
 # =============================================================================
 
+class Credential(Base):
+    """A reusable, encrypted provider credential that nodes can point at.
+
+    ``secret_encrypted`` holds a Fernet token of a JSON dict (app/crypto.py);
+    its fields depend on the service (app/ai_services.py). The plaintext is
+    never stored and never returned by the admin API.
+    """
+    __tablename__ = "credentials"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(255), nullable=False)
+    slug = Column(String(60), unique=True, nullable=False, index=True)
+    description = Column(Text, nullable=True)
+    service_key = Column(String(50), nullable=False, index=True)  # AI-service catalog key
+    secret_encrypted = Column(Text, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False, server_default='true')  # False = nodes using it stop serving
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+    nodes = relationship("OllamaNode", back_populates="credential")
+
+    def __repr__(self):
+        return f"<Credential(slug='{self.slug}', service='{self.service_key}')>"
+
+
 class OllamaNode(Base):
     """Ollama server node for load balancing"""
     __tablename__ = "nodes"
@@ -308,6 +333,8 @@ class OllamaNode(Base):
     bedrock_auth_mode = Column(String(20), nullable=True)  # 'iam' | 'api_key'
     scoped_models = Column(Boolean, default=False, nullable=True, server_default='false')  # If True, models only accessible via node:code:model prefix
     auto_cookie_refresh = Column(Boolean, default=False, nullable=False, server_default='false')  # Auto-capture WAF challenge cookies
+    service_key = Column(String(50), nullable=True)  # AI-service catalog key (app/ai_services.py); NULL = not specified
+    credential_id = Column(Integer, ForeignKey("credentials.id"), nullable=True, index=True)  # Vault credential; NULL = secrets live on this row
     last_health_check = Column(DateTime(timezone=True), nullable=True)
     health_status = Column(String(50), default='unknown')  # 'healthy', 'unhealthy', 'unknown'
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -316,6 +343,9 @@ class OllamaNode(Base):
     # Relationships
     node_models = relationship("NodeModel", back_populates="node", cascade="all, delete-orphan")
     load_metrics = relationship("NodeLoadMetric", back_populates="node", cascade="all, delete-orphan")
+    # Loaded with every node query: resolving a node's secrets must never
+    # trigger a lazy load (which fails outside the async greenlet).
+    credential = relationship("Credential", back_populates="nodes", lazy="selectin")
     
     def __repr__(self):
         return f"<OllamaNode(name='{self.name}', url='{self.base_url}', status='{self.health_status}')>"

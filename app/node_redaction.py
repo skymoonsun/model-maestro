@@ -139,11 +139,16 @@ def _iso(value: Any) -> Optional[str]:
     return value.isoformat() if value else None
 
 
-def public_node_fields(node: Any) -> Dict[str, Any]:
-    """Response fields for a node row, with every credential masked."""
+def stored_node_fields(node: Any) -> Dict[str, Any]:
+    """A node row as a dict of its STORED columns, secrets included.
+
+    Not safe to return from the API: pass it through ``redact_node_payload``
+    (or use ``public_node_fields``). For a node that uses a vault credential
+    the secret columns are empty; ``credential_id`` says where its key lives.
+    """
     scoped_models = getattr(node, "scoped_models", None)
     auto_cookie_refresh = getattr(node, "auto_cookie_refresh", None)
-    return redact_node_payload({
+    return {
         "id": node.id,
         "name": node.name,
         "base_url": node.base_url,
@@ -168,4 +173,11 @@ def public_node_fields(node: Any) -> Dict[str, Any]:
         "bedrock_auth_mode": getattr(node, "bedrock_auth_mode", None),
         "scoped_models": scoped_models if scoped_models is not None else False,
         "auto_cookie_refresh": auto_cookie_refresh if auto_cookie_refresh is not None else False,
-    })
+        "service_key": getattr(node, "service_key", None),
+        "credential_id": getattr(node, "credential_id", None),
+    }
+
+
+def public_node_fields(node: Any) -> Dict[str, Any]:
+    """Response fields for a node row, with every credential masked."""
+    return redact_node_payload(stored_node_fields(node))

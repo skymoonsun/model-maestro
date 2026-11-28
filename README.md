@@ -104,6 +104,7 @@ For a more detailed setup guide, see [`docs/SETUP.md`](docs/SETUP.md).
 - **AWS Bedrock Support** — Native AWS Bedrock Converse API node type with automatic credential forwarding, image input and streaming support.
 - **vLLM Support** — Native vLLM (OpenAI-compatible) node type with automatic health checks, model discovery and `Authorization: Bearer` header forwarding.
 - **OpenAI-Compatible Providers** — The `openai` node type takes the provider's API root as its base URL (`https://api.openai.com/v1`, `https://api.deepinfra.com/v1/openai`, `https://api.perplexity.ai`), so providers whose API does not live under `<host>/v1` work without a rewrite proxy.
+- **Credential Vault** — Store a provider key once, encrypted at rest (Fernet), and attach it to any number of nodes; replace it in one place and every node follows. Secrets are write-only: the admin API never returns a stored value. A built-in catalog of AI services supplies each provider's node type, default API root and credential fields.
 - **Cursor AI Support** — Connect Cursor API keys via the `cursor` node type. Automatically routes OpenAI-compatible requests to Cursor's backend (StandardAgents proxy or Cursor directly) with health checks and model discovery.
 - **Public Tunnel** — One-click Cloudflare (quick or named tunnel) and ngrok integration to expose your local API publicly without manual setup.
 - **Model Groups** — Group models into logical units with fallback chains. Requests dynamically resolve to the best member based on capability tags (vision, tools) and strategy.
@@ -216,6 +217,10 @@ Copy `.env.example` to `.env` and set:
 OLLAMA_BASE_URL=http://host.docker.internal:11434
 JWT_SECRET_KEY=change-this-to-a-strong-secret
 LOG_LEVEL=INFO
+
+# Credential vault key (optional; falls back to JWT_SECRET_KEY).
+# Must never change once credentials are stored — see "Credentials" below.
+# CREDENTIAL_ENCRYPTION_KEY=
 
 # PostgreSQL
 DATABASE_URL=postgresql+asyncpg://maestro_user:maestro_password@postgres:5432/maestro
@@ -570,6 +575,60 @@ curl -X PATCH http://localhost:8000/admin/nodes/batch/priority \
   -H "Content-Type: application/json" \
   -d '{"priorities": [{"id": 1, "priority": 200}, {"id": 2, "priority": 100}]}'
 ```
+
+**Credentials**
+
+A credential holds a provider secret, encrypted in the database, that nodes point at instead of carrying their own key. The secret is write-only: responses report which fields are set (`has_secret_fields`), never their values.
+
+```bash
+# What can a credential belong to, and which fields does its secret have?
+curl http://localhost:8000/admin/credentials/services \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# Store a key
+curl -X POST http://localhost:8000/admin/credentials \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Team OpenAI",
+    "slug": "team-openai",
+    "service_key": "openai",
+    "secret": {"api_key": "sk-..."}
+  }'
+
+# Create a node that uses it (node type and base URL come from the service)
+curl -X POST http://localhost:8000/admin/nodes \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "openai-main", "service_key": "openai", "credential_id": 1}'
+
+# Attach it to an existing node / detach it again
+curl -X PATCH http://localhost:8000/admin/nodes/3 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"credential_id": 1}'      # {"credential_id": 0} detaches
+
+# Replace the key: every node using the credential is health-checked and
+# the result is returned as node_health
+curl -X PATCH http://localhost:8000/admin/credentials/1 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"secret": {"api_key": "sk-new..."}}'
+
+# Switch a key off everywhere at once (nodes using it stop serving)
+curl -X PATCH http://localhost:8000/admin/credentials/1 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"is_active": false}'
+```
+
+Notes:
+
+- A node without a credential keeps working from the key stored on the node itself; nothing has to be migrated.
+- A node that uses a credential cannot also carry a key of its own — the request is rejected rather than silently ignoring one of them.
+- A credential cannot be deleted while a node still uses it.
+- The encryption key is derived from `CREDENTIAL_ENCRYPTION_KEY`, or from `JWT_SECRET_KEY` when that is unset. **If the key in use changes, stored credentials can no longer be decrypted** (`readable: false`) and their secrets must be sent again. Set a dedicated `CREDENTIAL_ENCRYPTION_KEY` if you ever plan to rotate the JWT secret.
+- For an Antigravity credential, create it with an empty secret, attach it to the node and run the node's Google sign-in: the tokens are stored in the credential.
 
 **Tunnel**
 

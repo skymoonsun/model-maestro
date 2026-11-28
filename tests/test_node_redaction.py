@@ -80,6 +80,9 @@ def _node(**overrides):
         bedrock_auth_mode=None,
         scoped_models=None,
         auto_cookie_refresh=True,
+        service_key=None,
+        credential_id=None,
+        credential=None,
     )
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -431,3 +434,13 @@ def test_migration_redacts_legacy_audit_details():
 
 def test_migration_extends_the_current_head():
     assert _load_migration().down_revision == "d4e5f6a7b8c9"
+
+
+def test_public_fields_name_the_service_and_credential_of_a_node():
+    from app.node_redaction import public_node_fields
+
+    fields = public_node_fields(_node(service_key="anthropic", credential_id=7, api_key=None))
+
+    assert fields["service_key"] == "anthropic"
+    assert fields["credential_id"] == 7
+    assert fields["api_key_set"] is False

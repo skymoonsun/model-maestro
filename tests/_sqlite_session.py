@@ -1,15 +1,23 @@
 """In-memory SQLite stand-in for the async Postgres session.
 
 Lets a test run the gateway's real SQLAlchemy statements (aggregates,
-filters, joins) against real rows without a live Postgres. Only tables whose
-columns are portable (no ARRAY/JSONB) can be created here.
+filters, joins) against real rows without a live Postgres. JSONB columns are
+created as SQLite JSON, so tables such as ``nodes`` can be used directly;
+tables with ARRAY columns still need a stand-in passed through ``ddl=``.
 """
 
 from contextlib import asynccontextmanager
 from typing import Iterable
 
 from sqlalchemy import create_engine, text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
+
+
+@compiles(JSONB, "sqlite")
+def _jsonb_as_sqlite_json(element, compiler, **kw):
+    return "JSON"
 
 
 class AsyncSessionAdapter:
@@ -29,6 +37,12 @@ class AsyncSessionAdapter:
 
     async def rollback(self):
         self._session.rollback()
+
+    async def refresh(self, obj):
+        self._session.refresh(obj)
+
+    async def delete(self, obj):
+        self._session.delete(obj)
 
     def add(self, obj):
         self._session.add(obj)

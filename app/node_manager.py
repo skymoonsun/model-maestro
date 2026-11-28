@@ -7,6 +7,15 @@ from datetime import datetime
 import httpx
 
 from app.upstream_urls import compose_upstream_url, is_openai_compatible
+from app.node_credentials import (
+    CredentialUnavailable,
+    headers_to_persist,
+    resolve_node_secrets,
+    routing_node_dict,
+    seal_routing_nodes,
+    unseal_routing_nodes,
+    upstream_auth_headers,
+)
 
 from app.repositories.node_repository import (
     NodeRepository,
@@ -195,6 +204,43 @@ class NodeManager:
         except Exception as e:
             logger.error(f"Health check error for {base_url}: {e}")
             return False, str(e), None
+
+    async def health_check_node_row(
+        self,
+        node: Any,
+        timeout: float = 5.0,
+    ) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
+        """Health-check a node row with the secrets it actually uses.
+
+        Resolves the node's vault credential (or the columns on its own row),
+        runs ``health_check_node`` and returns ``(healthy, error,
+        headers_to_store)``. ``headers_to_store`` is what should be written to
+        ``nodes.headers`` when the check captured a refreshed WAF cookie —
+        without the credential's auth headers. A node whose credential is
+        disabled or unreadable is reported unhealthy without being called.
+        """
+        try:
+            secrets = resolve_node_secrets(node)
+        except CredentialUnavailable as exc:
+            return False, str(exc), None
+
+        node_headers = getattr(node, 'headers', None)
+        is_healthy, error, updated_headers = await self.health_check_node(
+            secrets.base_url or node.base_url,
+            secrets.bearer_key,
+            timeout=timeout,
+            node_type=getattr(node, 'node_type', 'ollama'),
+            headers=secrets.headers_for(node_headers),
+            oauth_tokens=secrets.oauth_tokens,
+            project_id=secrets.project_id,
+            aws_secret_key=secrets.aws_secret_access_key,
+            aws_region=secrets.aws_region,
+            aws_session_token=secrets.aws_session_token,
+            bedrock_auth_mode=getattr(node, 'bedrock_auth_mode', None),
+            health_check_url=getattr(node, 'health_check_url', None),
+            auto_cookie_refresh=getattr(node, 'auto_cookie_refresh', False),
+        )
+        return is_healthy, error, headers_to_persist(updated_headers, node_headers, secrets.auth_headers)
 
     async def discover_models_from_node(
         self,
@@ -399,26 +445,42 @@ class NodeManager:
         if not node:
             return {"success": False, "error": "Node not found"}
 
+        # Secrets come from the node's vault credential, or from its own row
+        # when it has none.
+        try:
+            secrets = resolve_node_secrets(node)
+        except CredentialUnavailable as exc:
+            await node_repo.update_health_status(node_id, "unhealthy", str(exc))
+            return {
+                "success": False,
+                "node_id": node_id,
+                "node_name": node.name,
+                "error": str(exc)
+            }
+
         # Discover models (is_available is preserved by upsert;
         # models removed from the node are NOT marked unavailable —
         # the admin may have intentionally disabled a model.)
+        node_headers = getattr(node, 'headers', None)
         success, models, error, updated_headers = await self.discover_models_from_node(
-            node.base_url,
-            node.api_key,
+            secrets.base_url or node.base_url,
+            secrets.bearer_key,
             node_type=getattr(node, 'node_type', 'ollama'),
-            headers=getattr(node, 'headers', None),
-            oauth_tokens=getattr(node, 'oauth_tokens', None),
-            project_id=getattr(node, 'project_id', None),
-            aws_secret_key=getattr(node, 'aws_secret_key', None),
-            aws_region=getattr(node, 'aws_region', None),
-            aws_session_token=getattr(node, 'aws_session_token', None),
+            headers=secrets.headers_for(node_headers),
+            oauth_tokens=secrets.oauth_tokens,
+            project_id=secrets.project_id,
+            aws_secret_key=secrets.aws_secret_access_key,
+            aws_region=secrets.aws_region,
+            aws_session_token=secrets.aws_session_token,
             bedrock_auth_mode=getattr(node, 'bedrock_auth_mode', None),
             auto_cookie_refresh=getattr(node, 'auto_cookie_refresh', False),
         )
 
-        # Persist refreshed WAF cookie if captured
-        if updated_headers:
-            await node_repo.update(node_id, headers=updated_headers)
+        # Persist refreshed WAF cookie if captured (never the credential's
+        # own auth headers, which were only laid over the node's for the call)
+        to_store = headers_to_persist(updated_headers, node_headers, secrets.auth_headers)
+        if to_store:
+            await node_repo.update(node_id, headers=to_store)
 
         if not success:
             # Update node health status
@@ -553,8 +615,9 @@ class NodeManager:
             try:
                 cached = await redis_manager.get(cache_key)
                 if cached:
-                    import json
-                    return json.loads(cached)
+                    cached_nodes = unseal_routing_nodes(cached)
+                    if cached_nodes is not None:
+                        return cached_nodes
             except Exception:
                 pass
 
@@ -574,11 +637,13 @@ class NodeManager:
             include_unavailable=include_unavailable,
         )
 
-        # Store in Redis for next time
+        # Store in Redis for next time. The dicts carry resolved secrets, so
+        # those fields are encrypted before they leave the process.
         if redis_manager:
             try:
-                import json
-                await redis_manager.set(cache_key, json.dumps(nodes), expire=CACHE_TTL["MODEL_NODES"])
+                await redis_manager.set(
+                    cache_key, seal_routing_nodes(nodes), expire=CACHE_TTL["MODEL_NODES"]
+                )
             except Exception:
                 pass
 
@@ -639,24 +704,16 @@ class NodeManager:
                 node_repo = NodeRepository(session)
                 nodes = await node_repo.list_active()
                 nodes = [n for n in nodes if getattr(n, 'node_type', 'ollama') not in ('antigravity', 'bedrock', 'cursor')]
-                return [
-                    {
-                        "node_id": node.id,
-                        "node_name": node.name,
-                        "base_url": node.base_url,
-                        "api_key": node.api_key,
-                        "node_type": getattr(node, 'node_type', 'ollama'),
-                        "priority": node.priority,
-                        "weight": node.weight,
-                        "health_status": node.health_status,
-                        "headers": node.headers,
-                        "oauth_tokens": node.oauth_tokens,
-                        "project_id": node.project_id,
-                        "scoped_models": node.scoped_models,
-                    }
-                    for node in nodes
-                    if node.health_status in ("healthy", "unknown")
-                ]
+                out: List[Dict[str, Any]] = []
+                for node in nodes:
+                    if node.health_status not in ("healthy", "unknown"):
+                        continue
+                    try:
+                        out.append(routing_node_dict(node))
+                    except CredentialUnavailable as exc:
+                        # One unusable credential must not empty the whole list.
+                        logger.error(f"[NodeManager] node {node.id} ({node.name}) skipped: {exc}")
+                return out
         except Exception as e:
             logger.error(f"[NodeManager] Error fetching active nodes: {e}")
             return []
@@ -698,13 +755,12 @@ class NodeManager:
             raise ValueError(f"Node {node_id} not found")
         
         client = await self.get_client()
-        request_headers = {}
-        if getattr(node, 'headers', None):
-            request_headers.update(node.headers)
-        if node.api_key:
-            request_headers["Authorization"] = f"Bearer {node.api_key}"
+        secrets = resolve_node_secrets(node)
+        request_headers = upstream_auth_headers(
+            secrets.bearer_key, secrets.headers_for(getattr(node, 'headers', None))
+        )
 
-        url = f"{node.base_url.rstrip('/')}/api/pull"
+        url = f"{(secrets.base_url or node.base_url).rstrip('/')}/api/pull"
 
         async with client.stream(
             "POST",
