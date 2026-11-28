@@ -117,12 +117,13 @@ def is_tracked() -> bool:
     return bool(request_facts.get(_FACT)) and not request_facts.get(_ENDED)
 
 
-async def end_after_body(body: AsyncIterator[Any]) -> AsyncIterator[Any]:
+async def end_after_body(body: AsyncIterator[Any], on_end: Optional[Any] = None) -> AsyncIterator[Any]:
     """Pass a streamed body through, and make sure the request is announced as ended when it is over.
 
     The request logger normally ends it with the real outcome. This covers
     the streams it never sees: a client that went away mid-answer (499), or a
-    request nobody is logged for.
+    request nobody is logged for. ``on_end(status)`` is called with the same
+    status, for whoever else has something to close (the request's trace).
     """
     finished = False
     try:
@@ -130,10 +131,16 @@ async def end_after_body(body: AsyncIterator[Any]) -> AsyncIterator[Any]:
             yield chunk
         finished = True
     finally:
+        status = 200 if finished else 499
         try:
-            await end_current(200 if finished else 499)
+            await end_current(status)
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[Live] end after body failed: {exc}")
+        if on_end is not None:
+            try:
+                on_end(status)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[Live] end callback failed: {exc}")
 
 
 async def get_inflight() -> List[Dict[str, Any]]:

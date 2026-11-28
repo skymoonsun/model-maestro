@@ -407,6 +407,8 @@ class RequestLogItem(BaseModel):
     billing_mode: Optional[str] = None  # usage | flat | local
     cache_status: Optional[str] = None  # "hit" = answered from the response cache
     cost_saved_usd: Optional[float] = None
+    trace_id: Optional[str] = None  # the request's exported trace, when tracing is on
+    trace_url: Optional[str] = None  # a link to it, when TRACE_URL_TEMPLATE is set
     created_at: Optional[str] = None
 
 class RequestLogResponse(BaseModel):

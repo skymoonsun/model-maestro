@@ -53,6 +53,17 @@ class Settings(BaseSettings):
     price_catalog_url: str = "https://models.dev/api.json"
     price_catalog_sync_hours: int = 0
 
+    # Tracing (app/services/request_trace.py): export every model request as
+    # an OpenTelemetry trace to an OTLP/HTTP collector. Empty = off.
+    otlp_endpoint: str = ""
+    otlp_headers: str = ""  # "name=value,name2=value2", e.g. an API key the collector wants
+    otlp_service_name: str = "model-maestro"
+    # Prompts and answers are NOT exported unless this is switched on.
+    tracing_capture_content: bool = False
+    tracing_max_attr_chars: int = 8000
+    # Link to a trace in your viewer, shown in Request Logs: "https://viewer/traces/{trace_id}"
+    trace_url_template: str = ""
+
     class Config:
         env_file = ".env"
         case_sensitive = False

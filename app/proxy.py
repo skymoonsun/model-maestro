@@ -40,7 +40,7 @@ from app.config import get_settings, model_mapper, model_group_manager, get_cont
 from app.user_manager import user_manager
 from app.auth import get_current_user
 from app.google_proxy import proxy_antigravity_request
-from app.services import attempt_trail, live_events
+from app.services import attempt_trail, live_events, request_trace
 from app import auto_model, flow_routing, internal_calls, request_facts, response_cache, routing_trace
 from app.node_credentials import CredentialUnavailable, resolve_node_secrets, routing_node_dict
 from app.ollama_openai_bridge import (
@@ -2934,6 +2934,10 @@ class OllamaProxy:
             final_status=status_code if status_code is not None else 200, final_model=model_name,
             final_prompt_tokens=prompt_tokens, final_completion_tokens=completion_tokens,
         )
+        request_trace.finish(
+            status_code if status_code is not None else 200, model=model_name,
+            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, error=error_message,
+        )
 
         from app.background_tasks import queue_activity_log_async
 
@@ -2954,6 +2958,7 @@ class OllamaProxy:
             cached_tokens=request_facts.get("cached_tokens"),
             cache_status=request_facts.get(response_cache.STATUS),
             cache_saved=request_facts.get(response_cache.SAVED),
+            trace_id=request_trace.current_trace_id(),
         )
 
     async def _serve_from_cache(
@@ -2978,6 +2983,7 @@ class OllamaProxy:
         request_facts.note(**{
             response_cache.STATUS: "hit", response_cache.SAVED: meta, "cache_headers": headers,
         })
+        request_trace.note_cache_hit()
         served_by = meta.get("model") or model_name
         if username and served_by:
             await self._log_user_activity(
@@ -3046,6 +3052,14 @@ class OllamaProxy:
             return
         if ok:
             request_facts.note(served_base_url=base_url)  # for the request's log row
+            request_trace.add_attempt(base_url, duration_ms, True)
+        else:
+            # The failure was recorded in the attempt trail just before this call.
+            failed = (attempt_trail.entries() or [{}])[-1]
+            request_trace.add_attempt(
+                base_url, duration_ms, False, model=failed.get("model"),
+                status=failed.get("status"), error=failed.get("reason"),
+            )
 
         async def _do() -> None:
             try:
@@ -3150,6 +3164,11 @@ class OllamaProxy:
         ):
             await live_events.start_current(
                 username, requested, source or self._detect_request_source(endpoint), url_path or endpoint)
+            request_trace.start(
+                endpoint=endpoint, model=requested, username=username,
+                source=source or self._detect_request_source(endpoint), stream=bool(stream),
+                headers=client_headers or condition_headers, body=data,
+            )
 
         def close_trace(status_code: int) -> None:
             routing_trace.finish(status_code, int((time.monotonic() - started) * 1000))
@@ -3163,12 +3182,14 @@ class OllamaProxy:
         except HTTPException as exc:
             close_trace(exc.status_code)
             await live_events.end_current(exc.status_code)  # no-op when the logger already ended it
+            request_trace.finish(exc.status_code, error=exc.detail if isinstance(exc.detail, str) else None)
             if isinstance(exc.detail, str):
                 exc.detail = attempt_trail.with_summary(exc.detail)
             raise
         except Exception:
             close_trace(500)
             await live_events.end_current(500)
+            request_trace.finish(500, error="internal error")
             raise
         # A streamed answer has not been produced yet: its trace is closed
         # when the stream is logged (_log_user_activity), with the real outcome.
@@ -3183,10 +3204,11 @@ class OllamaProxy:
         if not isinstance(result, StreamingResponse):
             close_trace(200)
             await live_events.end_current(200)
-        elif live_events.is_tracked():
+            request_trace.finish(200)
+        elif live_events.is_tracked() or request_trace.is_open():
             # The logger ends a stream with its real outcome; this covers the
             # streams it never sees (client gone, nobody to log for).
-            result.body_iterator = live_events.end_after_body(result.body_iterator)
+            result.body_iterator = live_events.end_after_body(result.body_iterator, on_end=request_trace.finish)
         return result
 
     async def _proxy_request_inner(
@@ -3280,6 +3302,10 @@ class OllamaProxy:
                 await live_events.update_current(
                     model=resolved_name if isinstance(resolved_name, str) else None,
                     group=original_model if is_group_request else None,
+                )
+                request_trace.note_routing(
+                    group=original_model if is_group_request else None,
+                    model=resolved_name if isinstance(resolved_name, str) else None,
                 )
 
         # Extract model name for node selection and logging

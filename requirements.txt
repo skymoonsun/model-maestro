@@ -11,3 +11,6 @@ redis==5.0.1
 orjson==3.11.8
 boto3==1.34.0
 cryptography>=42.0.0
+# Tracing export (optional: without them tracing stays off)
+opentelemetry-sdk>=1.25.0
+opentelemetry-exporter-otlp-proto-http>=1.25.0

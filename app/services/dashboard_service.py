@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session_maker
 from app.models_db import User, UserActivityLog, ModelMapping, UserLimit
+from app.services import request_trace
 
 logger = logging.getLogger(__name__)
 
@@ -459,6 +460,8 @@ class DashboardService:
                     "cost_usd": float(log.cost_usd) if log.cost_usd is not None else None,
                     "billing_mode": log.billing_mode,
                     "cache_status": log.cache_status,
+                    "trace_id": log.trace_id,
+                    "trace_url": request_trace.trace_url(log.trace_id),
                     "cost_saved_usd": float(log.cost_saved_usd) if log.cost_saved_usd is not None else None,
                     "created_at": log.created_at.isoformat() if log.created_at else None
                 })

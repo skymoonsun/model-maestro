@@ -167,6 +167,8 @@ class UserActivityLog(Base):
     # the cache, with what asking a model again would have cost.
     cache_status = Column(String(16), nullable=True, index=True)
     cost_saved_usd = Column(Numeric(16, 8), nullable=True)
+    # Id of the request's exported trace (app/services/request_trace.py), when tracing is on.
+    trace_id = Column(String(32), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     
     # Relationships
