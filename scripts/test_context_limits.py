@@ -16,7 +16,7 @@ Docker container içinde çalıştırma:
     python3 scripts/test_context_limits.py
 
 Lokal çalıştırma:
-  OLLAMA_BASE_URL=http://194.87.188.8:11434 python3 scripts/test_context_limits.py
+  OLLAMA_BASE_URL=http://203.0.113.10:11434 python3 scripts/test_context_limits.py
 
 Not: Her model testi birkaç dakika sürebilir (binary search + büyük payload'lar).
 """

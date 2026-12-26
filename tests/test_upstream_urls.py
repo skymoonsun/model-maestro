@@ -73,7 +73,7 @@ def test_norm_strips_a_trailing_version_segment():
 
 
 def test_norm_leaves_other_paths_alone():
-    assert norm_base_for_match("http://194.87.188.8:11434") == "http://194.87.188.8:11434"
+    assert norm_base_for_match("http://203.0.113.10:11434") == "http://203.0.113.10:11434"
     assert norm_base_for_match("https://bedrock-runtime.us-east-1.amazonaws.com") == \
         "https://bedrock-runtime.us-east-1.amazonaws.com"
     # a version that is not the LAST segment is part of the address

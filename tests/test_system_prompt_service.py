@@ -33,8 +33,8 @@ class TestMatch:
         assert m == []
 
     def test_node_matches_name_code_or_id(self):
-        prompts = [_p("node", "42", "BY_ID"), _p("node", "trmix", "BY_CODE")]
-        m = S._match(prompts, mapping=None, model=None, group=None, node_keys={"main", "trmix", "42"})
+        prompts = [_p("node", "42", "BY_ID"), _p("node", "gpu-1", "BY_CODE")]
+        m = S._match(prompts, mapping=None, model=None, group=None, node_keys={"main", "gpu-1", "42"})
         assert {x["prompt"] for x in m} == {"BY_ID", "BY_CODE"}
 
     def test_none_context_does_not_match_empty(self):
@@ -265,14 +265,14 @@ class TestConditions:
     def test_conditions_see_the_group_node_mapping_and_model_of_the_request(self, monkeypatch):
         svc = self._service_with([
             _conditional("user", "alice", "IN-GROUP", _when("group", "equals", "fast-models")),
-            _conditional("user", "alice", "ON-NODE", _when("node", "equals", "trmix")),
+            _conditional("user", "alice", "ON-NODE", _when("node", "equals", "gpu-1")),
             _conditional("user", "alice", "VIA-MAPPING", _when("mapping", "contains", "qwen")),
             _conditional("user", "alice", "OTHER-MODEL", _when("model", "equals", "llama3")),
         ], monkeypatch)
 
         out = self._run(svc.apply_to_request(
             self._chat(), user="alice", group="fast-models", mapping="qwen-fast", model="qwen3:cloud",
-            node_name="main", node_code="trmix", node_id=7,
+            node_name="main", node_code="gpu-1", node_id=7,
         ))
 
         assert self._system_text(out) == "IN-GROUP\n\nON-NODE\n\nVIA-MAPPING"

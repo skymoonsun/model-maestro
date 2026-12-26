@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/assets/cover.png" alt="Model Maestro" width="720" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/cover.png" />
+    <img src="docs/assets/cover-light.png" alt="Model Maestro" width="720" />
+  </picture>
 </p>
 
 <p align="center">
@@ -68,7 +71,7 @@
 
 ```bash
 # 1. Clone
-git clone <repository-url> && cd model-maestro
+git clone https://github.com/skymoonsun/model-maestro.git && cd model-maestro
 
 # 2. Configure
 cp .env.example .env
@@ -101,7 +104,7 @@ For a more detailed setup guide, see [`docs/SETUP.md`](docs/SETUP.md).
 - **Several Mappings per Display Name** — One display name can map to a different real name on each node (`gpt-oss` → `gpt-oss:120b-cloud` on an Ollama node, `openai/gpt-oss-120b` on an OpenAI-compatible one). Requests are routed across all of those nodes and each node is sent the name it knows the model by.
 - **Model Metadata Without Mappings** — Each model's context length and capabilities are collected when its node is synced (from the provider's model listing, or Ollama's `/api/show`), so a model nobody mapped still reports a real context window instead of a fixed default. Well-known model families fill the gap for providers that publish nothing, and a value can be set by hand with `PATCH /admin/models/{model}/metadata`, which locks it against later syncs.
 - **System Prompts with Conditions and History** — Admin-defined system prompts are injected by scope (user, node, group, model, mapping) and can be narrowed further with conditions on the request — a header, the model, the group, the node or the user, combined with all/any. Every change of content is kept as a version that can be read and restored.
-- **Node-Scoped Routing via Model Prefix** — Force a request to a specific node by prefixing the model name: `node:trmix:kimi-k2.6:latest` routes directly to the node with code `trmix`.
+- **Node-Scoped Routing via Model Prefix** — Force a request to a specific node by prefixing the model name: `node:gpu-1:kimi-k2.6:latest` routes directly to the node with code `gpu-1`.
 - **Multi-Node Load Balancing** — Round-robin, weighted and priority-based strategies across Ollama and vLLM nodes.
 - **Antigravity Support** — Google v1internal API proxy via OAuth 2.0. Access Gemini and Claude models through Google's infrastructure as a first-class provider alongside Ollama and vLLM.
 - **AWS Bedrock Support** — Native AWS Bedrock Converse API node type with automatic credential forwarding, image input and streaming support.
@@ -640,7 +643,7 @@ curl -X POST http://localhost:8000/admin/nodes \
     "name": "main",
     "base_url": "http://localhost:11434",
     "priority": 100,
-    "code": "trmix",
+    "code": "gpu-1",
     "node_type": "ollama"
   }'
 
@@ -1082,9 +1085,9 @@ Client sees:        gpt-oss:120b
 Force a request to a specific node by prefixing the model name with its `code`:
 
 ```
-Client sends:       node:trmix:kimi-k2.6:latest
-Gateway parses:     code = "trmix", model = "kimi-k2.6:latest"
-Node lookup:        trmix → node #3
+Client sends:       node:gpu-1:kimi-k2.6:latest
+Gateway parses:     code = "gpu-1", model = "kimi-k2.6:latest"
+Node lookup:        gpu-1 → node #3
 Model mapping:      kimi-k2.6:latest → kimi-k2.6:latest-cloud
 Node #3 receives:   kimi-k2.6:latest-cloud
 ```
@@ -1299,4 +1302,4 @@ cd frontend && npm run lint
 
 ## License
 
-MIT
+[MIT](LICENSE)

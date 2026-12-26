@@ -917,7 +917,7 @@ POST /admin/nodes
   "priority": 100,
   "weight": 10,
   "is_active": true,
-  "code": "trmix",
+  "code": "gpu-1",
   "node_type": "ollama",
   "warmup_enabled": true
 }
