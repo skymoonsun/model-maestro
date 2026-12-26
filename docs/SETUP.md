@@ -22,7 +22,7 @@ Complete setup instructions for Model Maestro.
 The development stack includes PostgreSQL, Redis, FastAPI and the Next.js frontend.
 
 ```bash
-git clone <repository-url> && cd model-maestro
+git clone https://github.com/skymoonsun/model-maestro.git && cd model-maestro
 cp .env.example .env
 # Edit .env with your settings
 docker compose -f docker-compose.dev.yml up --build -d

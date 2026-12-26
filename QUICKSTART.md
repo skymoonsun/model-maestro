@@ -15,7 +15,7 @@ Get the Model Maestro gateway running in under 5 minutes.
 
 ```bash
 # Clone the repository
-git clone <repository-url> && cd model-maestro
+git clone https://github.com/skymoonsun/model-maestro.git && cd model-maestro
 
 # Configure environment
 cp .env.example .env

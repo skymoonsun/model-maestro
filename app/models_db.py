@@ -434,7 +434,7 @@ class OllamaNode(Base):
     
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(255), unique=True, nullable=False, index=True)  # "main-server", "backup-1"
-    base_url = Column(String(500), nullable=False)  # "http://194.87.188.8:11434"
+    base_url = Column(String(500), nullable=False)  # "http://203.0.113.10:11434"
     api_key = Column(String(2000), nullable=True)  # Optional auth header (JWT tokens can be very long)
     priority = Column(Integer, default=0)  # Higher = preferred (fallback order)
     weight = Column(Integer, default=100)  # Load balancing weight
@@ -442,7 +442,7 @@ class OllamaNode(Base):
     node_type = Column(String(50), default='ollama', nullable=False)  # 'ollama', 'vllm', 'openai', 'antigravity', 'bedrock', 'cursor'
     warmup_enabled = Column(Boolean, default=True, nullable=False, server_default='true')  # Enable model warmup for this node
     auto_sync_enabled = Column(Boolean, default=True, nullable=False, server_default='true')  # Include in background model discovery sync
-    code = Column(String(30), unique=True, nullable=True, index=True)  # Short routing code e.g. "trmix", "us-east-1"
+    code = Column(String(30), unique=True, nullable=True, index=True)  # Short routing code e.g. "gpu-1", "us-east-1"
     health_check_url = Column(String(500), nullable=True)  # Custom health check endpoint
     headers = Column(JSONB, nullable=True)  # Custom HTTP headers as {"X-Custom": "value"}
     oauth_tokens = Column(JSONB, nullable=True)  # Google OAuth tokens {"access_token": "...", "refresh_token": "...", "expires_in": 3600}

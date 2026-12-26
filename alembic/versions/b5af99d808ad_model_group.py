@@ -123,7 +123,7 @@ def upgrade() -> None:
     op.alter_column('ollama_nodes', 'base_url',
                existing_type=sa.VARCHAR(length=500),
                comment=None,
-               existing_comment='Ollama server URL: http://194.87.188.8:11434',
+               existing_comment='Ollama server URL: http://203.0.113.10:11434',
                existing_nullable=False)
     op.alter_column('ollama_nodes', 'api_key',
                existing_type=sa.VARCHAR(length=500),
@@ -185,7 +185,7 @@ def downgrade() -> None:
                existing_nullable=True)
     op.alter_column('ollama_nodes', 'base_url',
                existing_type=sa.VARCHAR(length=500),
-               comment='Ollama server URL: http://194.87.188.8:11434',
+               comment='Ollama server URL: http://203.0.113.10:11434',
                existing_nullable=False)
     op.alter_column('ollama_nodes', 'name',
                existing_type=sa.VARCHAR(length=255),

@@ -2814,7 +2814,7 @@ class OllamaProxy:
         """Parse node-scoped model name prefix.
 
         Format: node:{code}:{actual_model_name}
-        Example: node:trmix:kimi-k2.6:latest -> ("trmix", "kimi-k2.6:latest")
+        Example: node:gpu-1:kimi-k2.6:latest -> ("gpu-1", "kimi-k2.6:latest")
 
         Returns: (node_code, actual_model) or (None, model_name) if no prefix.
         """

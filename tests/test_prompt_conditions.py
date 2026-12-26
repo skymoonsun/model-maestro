@@ -14,7 +14,7 @@ CONTEXT = {
     "model": "qwen3:cloud",
     "mapping": "qwen",
     "group": "fast-models",
-    "node": {"id": 7, "name": "main-server", "code": "trmix"},
+    "node": {"id": 7, "name": "main-server", "code": "gpu-1"},
     "user": "alice",
 }
 
@@ -79,9 +79,9 @@ def test_a_missing_source_fails_every_comparison_even_the_negative_ones():
 
 def test_node_matches_by_name_code_or_id():
     assert _one("node", "equals", "main-server") is True
-    assert _one("node", "equals", "TRMIX") is True
+    assert _one("node", "equals", "GPU-1") is True
     assert _one("node", "equals", "7") is True
-    assert _one("node", "not_equals", "trmix") is False
+    assert _one("node", "not_equals", "gpu-1") is False
     assert _one("node", "not_equals", "other") is True
 
 

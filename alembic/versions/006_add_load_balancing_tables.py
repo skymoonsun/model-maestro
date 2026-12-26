@@ -32,7 +32,7 @@ def upgrade():
         sa.Column('name', sa.String(255), unique=True, nullable=False, index=True,
                   comment='Friendly name: "main-server", "backup-1"'),
         sa.Column('base_url', sa.String(500), nullable=False,
-                  comment='Ollama server URL: http://194.87.188.8:11434'),
+                  comment='Ollama server URL: http://203.0.113.10:11434'),
         sa.Column('api_key', sa.String(500), nullable=True,
                   comment='Optional API key for authentication'),
         sa.Column('priority', sa.Integer(), default=0,

@@ -158,7 +158,7 @@ async def create_node(
     Create a new Ollama node.
     
     - **name**: Unique name for the node (e.g., "main-server", "backup-1")
-    - **base_url**: Ollama server URL (e.g., "http://194.87.188.8:11434")
+    - **base_url**: Ollama server URL (e.g., "http://203.0.113.10:11434")
     - **api_key**: Optional API key for authentication
     - **priority**: Higher = preferred (default: 0)
     - **weight**: Load balancing weight (default: 100)
